@@ -642,8 +642,6 @@ int galoshEstimateNoiseModelFromFrame(mlvObject_t * video, uint64_t frame_index)
     if (frame_index >= frames) frame_index = frames - 1;
 
     processingObject_t *p = video->processing;
-    float black, white;
-    getMlvGaloshRawLevels(video, &black, &white);
     const int factor = getMlvGaloshAnamorphicFactor(video);
     const int padded_width = (width + 1) & ~1;
     const int padded_height = (height + 1) & ~1;
@@ -665,6 +663,13 @@ int galoshEstimateNoiseModelFromFrame(mlvObject_t * video, uint64_t frame_index)
     pthread_mutex_lock(&video->cache_mutex);
     getMlvRawFrameFloat(video, frame_index, raw);
     pthread_mutex_unlock(&video->cache_mutex);
+
+    /* Read the raw levels AFTER decoding: for Dual ISO with auto correction the
+     * first decode is what resolves the exposure match and rewrites the DNG
+     * black/white levels, so reading them earlier would normalize with stale
+     * values and yield a different noise model than the render path uses. */
+    float black, white;
+    getMlvGaloshRawLevels(video, &black, &white);
 
     /* Normalize into the same padded grid the bridge denoises. */
     galosh_normalize_frame(raw, norm, width, height, padded_width, black, white);

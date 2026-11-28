@@ -1685,8 +1685,6 @@ void processingSetBlackAndWhiteLevel(processingObject_t * processing,
                                       float mlvBlackLevel, int mlvWhiteLevel, int mlvBitDepth )
 {
     /* Convert levels to 16bit */
-    const float old_black = processing->black_level;
-    const int old_white = processing->white_level;
     int bits_shift = 16 - mlvBitDepth;
     if( mlvBlackLevel >= 0 )
     {
@@ -1699,11 +1697,6 @@ void processingSetBlackAndWhiteLevel(processingObject_t * processing,
         /* Lowering white level a bit avoids pink grain in highlihgt reconstruction */
         processing->white_level = (int)((double)(mlvWhiteLevel << bits_shift) * 0.993);
     }
-
-    /* GALOSH normalizes with these levels, so a change invalidates its clip
-     * noise model.  Unchanged calls (export, repeated setup) keep the model. */
-    if (processing->black_level != old_black || processing->white_level != old_white)
-        processingResetGaloshNoise(processing);
 
     /* How much it needs to be stretched */
     double stretch = 65535.0 / (double)(processing->white_level - processing->black_level);

@@ -59,12 +59,10 @@ void resetMlvRenderCache(mlvObject_t * video)
 
 void resetMlvCache(mlvObject_t * video)
 {
+    /* Raw changes affect the rendered Bayer data but must not touch the GALOSH
+     * clip model: it is estimated once per clip and stays valid until the user
+     * re-estimates it or loads another clip. */
     resetMlvRenderCache(video);
-
-    /* Anything that reaches here changes the raw Bayer data or its
-     * normalization, so the clip noise model is stale.  Render-only GALOSH
-     * changes use resetMlvRenderCache() instead. */
-    if (video->processing) processingResetGaloshNoise(video->processing);
 }
 
 void disableMlvCaching(mlvObject_t * video)
