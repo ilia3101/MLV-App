@@ -26,6 +26,8 @@ public:
     ~EditSliderValueDialog();
     Ui::EditSliderValueDialog *ui;
     void autoSetup( QSlider *slider, DoubleClickLabel *label, double precision, int decimals, double factor );
+    void autoSetup( double minimum, double maximum, double precision, int decimals,
+                    double value, DoubleClickLabel *label );
     double getValue( void );
 
 private:

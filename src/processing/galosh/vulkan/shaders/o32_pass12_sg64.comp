@@ -1,0 +1,332 @@
+#version 450
+/* o32_pass12_sg64.comp — wave64 (native-S) subgroup-cooperative rewrite of
+ * o32_pass12_sg.comp for devices WITHOUT VK_EXT_subgroup_size_control.
+ *
+ * WHY THIS EXISTS: o32_pass12_sg pins S=32 via RequiredSubgroupSize because
+ * its lane<->coefficient map (flat = lane, lane+32 in two registers) is
+ * exact only at 32.  On a native wave64 device (e.g. RADV RENOIR,
+ * subgroupSize=64, no size-control extension) that pipeline cannot be
+ * created.  This variant instead maps ONE coefficient per lane of a 64-lane
+ * subgroup: flat = lane, S=64 by construction -- no pNext, no
+ * REQUIRE_FULL_SUBGROUPS, no extension string.  One 8x8 block per subgroup,
+ * 512 work-items = 8 subgroups per workgroup (vs 16 at S=32).
+ *
+ * NUMERIC CONTRACT vs o32_pass12_sg (bit-identical except noted):
+ *  - 2D WHT: butterflies across flat bits 0..5 via subgroupShuffleXor in
+ *    the same stage order (bits 0..2 rows, 3..5 cols); the S=32 variant
+ *    handles bit 5 in a register pair, here it is a shuffle.  Same add/sub
+ *    pairs => same values.
+ *  - MAD median: exact 64-element cross-lane bitonic sort (DC slot forced
+ *    to +INF) with sorted[31] = 32nd-smallest |AC|.  The comparator network
+ *    is identical to the S=32 variant's (same flat-index direction bits);
+ *    the j=32 step is a shuffle rather than an in-lane register min/max.
+ *  - n_nonzero = 1 + subgroupAdd(cnt), integer and exact.
+ *  - SOLE DEVIATION (inherited): pass2 wiener_energy = subgroupAdd of w*w
+ *    (tree order over 64 leaves instead of the scalar serial sum / the
+ *    32-lane two-register pairing) -> ~1 ulp, erased by the f16 store.
+ * (日) 1 サブグループ = 64 レーン = 係数 64 個 (1 係数/レーン)。
+ *   size-control 拡張なしで wave64 ネイティブに動作する。
+ *
+ * [FP16 v1] I/O contract identical to o32_pass12[_sg]: L_cs / L_cs_den
+ * are float16_t SSBOs; the pilot is rounded through f16 at its shared store.
+ *
+ * Host contract: local_size_x = 512 (8 wave64 subgroups), dispatch grid
+ * = ceil(W/28) x ceil(H/28) with vkCmdDispatchBase banding unchanged.
+ * The host selects this kernel only with GALOSH_VK_LUMA_SG=1. */
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : enable
+#include "galosh_f16_rne.glsl"
+layout(local_size_x = 512, local_size_y = 1) in;
+
+/* ---- compile-time constants (identical to o32_pass12[_sg]) ---- */
+#define GALOSH_BS      8
+#define GALOSH_BP     64
+#define GALOSH_STRIDE  2
+#define PHASE_MOD  (GALOSH_BS / GALOSH_STRIDE)
+#define N_PHASES   (PHASE_MOD * PHASE_MOD)
+#define HALO       (GALOSH_BS - GALOSH_STRIDE)
+#define WIENER_FLOOR  0.125f
+
+#define O32_TILE_SIZE 28
+#define O32_TILE_W     (O32_TILE_SIZE + 2 * HALO)
+#define O32_TILE_PIXELS (O32_TILE_W * O32_TILE_W)
+
+#define SGS 64u   /* native wave size; NO RequiredSubgroupSize pNext */
+
+const float kaiser_1d[8] = float[8](
+  0.34012f, 0.59885f, 0.84123f, 0.97659f,
+  0.97659f, 0.84123f, 0.59885f, 0.34012f
+);
+
+layout(std430, binding = 0) readonly  buffer Buf0 { float16_t input_buf[]; };
+layout(std430, binding = 1) writeonly buffer Buf1 { float16_t output_buf[]; };
+layout(push_constant) uniform PC {
+  int   width;
+  int   height;
+  float sigma_strength;
+  int   phase_stride;
+} pc;
+
+shared float tile_in[O32_TILE_PIXELS];
+shared float numer  [O32_TILE_PIXELS];
+shared float denom  [O32_TILE_PIXELS];
+shared float pilot  [O32_TILE_PIXELS];
+
+/* Butterfly across flat-index bit k.  Each lane holds flat = lane, so the
+ * partner is subgroupShuffleXor(v, 1<<k).  out[clear] = in[clear]+in[set],
+ * out[set] = in[clear]-in[set] — the exact wht8_f stage pattern. */
+void wht_stage(inout float v, const int k, const uint lane)
+{
+  const uint m = 1u << k;
+  const float o = subgroupShuffleXor(v, m);
+  if((lane & m) != 0u) v = o - v;
+  else                 v = v + o;
+}
+
+/* 2D 8x8 WHT: flat = r*8+c, so bits 0..2 = rows pass, 3..5 = cols pass
+ * — same stage ORDER as wht2d_8x8_f (all rows, then all cols). */
+void wht2d_sg(inout float v, const int normalize, const uint lane)
+{
+  wht_stage(v, 0, lane);
+  wht_stage(v, 1, lane);
+  wht_stage(v, 2, lane);
+  wht_stage(v, 3, lane);
+  wht_stage(v, 4, lane);
+  wht_stage(v, 5, lane);
+  if(normalize != 0)
+  {
+    const float inv = (1.0f / 64.0f);
+    v *= inv;
+  }
+}
+
+/* MAD sigma^2: exact median of the 63 |AC| via full 64-element bitonic
+ * sort (DC slot = +INF sorts last), pick sorted[31] = 32nd smallest
+ * = the scalar abs_ac[target] with target = 31.  Direction bits are the
+ * same as the S=32 variant's flat-index network: for j=32 the partner
+ * is now another lane rather than the second register in the lane. */
+float mad_sigma_y_sq_sg(const float b, const uint lane)
+{
+  float s = (lane == 0u) ? uintBitsToFloat(0x7F800000u) : abs(b);
+  for(uint k = 2u; k <= 64u; k <<= 1)
+  {
+    for(uint j = k >> 1; j > 0u; j >>= 1)
+    {
+      const float o = subgroupShuffleXor(s, j);
+      const bool keepmin = (((lane & j) == 0u) == ((lane & k) == 0u));
+      s = keepmin ? min(s, o) : max(s, o);
+    }
+  }
+  const float mad = subgroupShuffle(s, 31u);
+  const float sy = mad / 0.6745f;
+  return (sy * sy) / float(GALOSH_BP);
+}
+
+void main()
+{
+  const int tile_x = int(gl_WorkGroupID.x) * O32_TILE_SIZE;
+  const int tile_y = int(gl_WorkGroupID.y) * O32_TILE_SIZE;
+  const int lid = int(gl_LocalInvocationIndex);
+  const int wg_size = 512;
+  const uint lane = gl_SubgroupInvocationID;
+  const int sgid = int(gl_SubgroupID);
+  const int n_sg = int(gl_NumSubgroups);   /* 8 (512/64, full subgroups) */
+
+  const int img_rmax = pc.height - GALOSH_BS;
+  const int img_cmax = pc.width  - GALOSH_BS;
+
+  /* per-lane coefficient coordinates inside the block (flat = lane) */
+  const int dy = int(lane) >> 3, dx = int(lane) & 7;
+
+  /* ---- Step 1: load tile (+halo) ---- */
+  for(int i = lid; i < O32_TILE_PIXELS; i += wg_size)
+  {
+    const int lx = i % O32_TILE_W;
+    const int ly = i / O32_TILE_W;
+    const int gx = tile_x - HALO + lx;
+    const int gy = tile_y - HALO + ly;
+    tile_in[i] = (gx >= 0 && gx < pc.width && gy >= 0 && gy < pc.height)
+                 ? float(input_buf[gy * pc.width + gx]) : 0.0f;
+  }
+  memoryBarrierShared(); barrier();
+
+  /* ---- Step 2: zero accumulators ---- */
+  for(int i = lid; i < O32_TILE_PIXELS; i += wg_size)
+  {
+    numer[i] = 0.0f;
+    denom[i] = 0.0f;
+  }
+  memoryBarrierShared(); barrier();
+
+  /* ---- Step 3: Pass1 BayesShrink — one block per wave64 subgroup ---- */
+  {
+    const int n_blocks_dim = (O32_TILE_W - GALOSH_BS) / GALOSH_STRIDE + 1;
+    const float sigma_sq = pc.sigma_strength * pc.sigma_strength;
+    const float lambda_max_base = pc.sigma_strength * sqrt(2.0f * log(float(GALOSH_BP)));
+
+    for(int phase = 0; phase < N_PHASES; phase++)
+    {
+      const int px = phase % PHASE_MOD;
+      const int py = phase / PHASE_MOD;
+      if(pc.phase_stride > 1 &&
+         ((px % pc.phase_stride) != 0 || (py % pc.phase_stride) != 0)) continue;  /* WG-uniform: safe */
+      const int bpd   = (n_blocks_dim - px + PHASE_MOD - 1) / PHASE_MOD;
+      const int bpd_y = (n_blocks_dim - py + PHASE_MOD - 1) / PHASE_MOD;
+      const int n_blocks = bpd * bpd_y;
+
+      for(int bi = sgid; bi < n_blocks; bi += n_sg)
+      {
+        const int pbx = bi % bpd;
+        const int pby = bi / bpd;
+        const int bx = pbx * PHASE_MOD + px;
+        const int by = pby * PHASE_MOD + py;
+        if(bx >= n_blocks_dim || by >= n_blocks_dim) continue;
+
+        const int ref_c = bx * GALOSH_STRIDE;
+        const int ref_r = by * GALOSH_STRIDE;
+        const int img_ref_r = tile_y - HALO + ref_r;
+        const int img_ref_c = tile_x - HALO + ref_c;
+        if(img_ref_r < 0 || img_ref_r > img_rmax) continue;
+        if(img_ref_c < 0 || img_ref_c > img_cmax) continue;
+
+        /* block load: 1 coefficient per lane, registers only */
+        float b = tile_in[(ref_r + dy) * O32_TILE_W + (ref_c + dx)];
+
+        wht2d_sg(b, 0, lane);
+
+        const float sigma_y_sq = mad_sigma_y_sq_sg(b, lane);
+        const float sigma_x_sq = max(sigma_y_sq - sigma_sq, 0.0f);
+
+        float lambda;
+        if(sigma_x_sq < 1e-10f)
+          lambda = 1e30f;
+        else
+        {
+          lambda = (sigma_sq / sqrt(sigma_x_sq)) * sqrt(float(GALOSH_BP));
+          const float lambda_max_unorm = lambda_max_base * sqrt(float(GALOSH_BP));
+          if(lambda > lambda_max_unorm) lambda = lambda_max_unorm;
+        }
+
+        /* hard threshold (AC only; DC = lane 0 untouched) */
+        int cnt = 0;
+        if(lane != 0u)
+        {
+          if(abs(b) < lambda) b = 0.0f; else cnt++;
+        }
+        const int n_nonzero = 1 + subgroupAdd(cnt);   /* integer: exact */
+
+        wht2d_sg(b, 1, lane);
+
+        const float weight = 1.0f / float(n_nonzero);
+        {
+          const float kw = kaiser_1d[dy] * kaiser_1d[dx];
+          const float wkw = weight * kw;
+          const int pos = (ref_r + dy) * O32_TILE_W + (ref_c + dx);
+          numer[pos] += wkw * b;
+          denom[pos] += wkw;
+        }
+      }
+      memoryBarrierShared(); barrier();
+    }
+  }
+
+  /* ---- Step 4: finalize Pass1 -> pilot (f16 contract round) ---- */
+  for(int i = lid; i < O32_TILE_PIXELS; i += wg_size)
+  {
+    const float d = denom[i];
+    pilot[i] = galosh_f16_rne((d > 1e-10f) ? (numer[i] / d) : tile_in[i]);
+  }
+  memoryBarrierShared(); barrier();
+
+  /* ---- Step 5: zero accumulators for Pass2 ---- */
+  for(int i = lid; i < O32_TILE_PIXELS; i += wg_size)
+  {
+    numer[i] = 0.0f;
+    denom[i] = 0.0f;
+  }
+  memoryBarrierShared(); barrier();
+
+  /* ---- Step 6: Pass2 Wiener — one block per wave64 subgroup ---- */
+  {
+    const int n_blocks_dim = (O32_TILE_W - GALOSH_BS) / GALOSH_STRIDE + 1;
+    const float sigma_sq_unorm = pc.sigma_strength * pc.sigma_strength * float(GALOSH_BP);
+
+    for(int phase = 0; phase < N_PHASES; phase++)
+    {
+      const int px = phase % PHASE_MOD;
+      const int py = phase / PHASE_MOD;
+      if(pc.phase_stride > 1 &&
+         ((px % pc.phase_stride) != 0 || (py % pc.phase_stride) != 0)) continue;  /* WG-uniform: safe */
+      const int bpd   = (n_blocks_dim - px + PHASE_MOD - 1) / PHASE_MOD;
+      const int bpd_y = (n_blocks_dim - py + PHASE_MOD - 1) / PHASE_MOD;
+      const int n_blocks = bpd * bpd_y;
+
+      for(int bi = sgid; bi < n_blocks; bi += n_sg)
+      {
+        const int pbx = bi % bpd;
+        const int pby = bi / bpd;
+        const int bx = pbx * PHASE_MOD + px;
+        const int by = pby * PHASE_MOD + py;
+        if(bx >= n_blocks_dim || by >= n_blocks_dim) continue;
+
+        const int ref_c = bx * GALOSH_STRIDE;
+        const int ref_r = by * GALOSH_STRIDE;
+        const int img_ref_r = tile_y - HALO + ref_r;
+        const int img_ref_c = tile_x - HALO + ref_c;
+        if(img_ref_r < 0 || img_ref_r > img_rmax) continue;
+        if(img_ref_c < 0 || img_ref_c > img_cmax) continue;
+
+        const int pos = (ref_r + dy) * O32_TILE_W + (ref_c + dx);
+        float n = tile_in[pos], p = pilot[pos];
+
+        wht2d_sg(n, 0, lane);
+        wht2d_sg(p, 0, lane);
+
+        /* empirical Wiener per coefficient; DC (lane 0) w = 1 */
+        float w;
+        if(lane == 0u)
+          w = 1.0f;
+        else
+        {
+          const float s2 = p * p;
+          w = s2 / (s2 + sigma_sq_unorm);
+          if(w < WIENER_FLOOR) w = WIENER_FLOOR;
+        }
+        n *= w;
+        /* [deviation] tree-order float reduction (see header) */
+        const float wiener_energy = subgroupAdd(w * w);
+
+        wht2d_sg(n, 1, lane);
+
+        const float weight = 1.0f / max(wiener_energy, 1e-6f);
+        {
+          const float kw = kaiser_1d[dy] * kaiser_1d[dx];
+          const float wkw = weight * kw;
+          numer[pos] += wkw * n;
+          denom[pos] += wkw;
+        }
+      }
+      memoryBarrierShared(); barrier();
+    }
+  }
+
+  /* ---- Step 7: finalize Pass2 -> global (interior only) ---- */
+  for(int i = lid; i < O32_TILE_SIZE * O32_TILE_SIZE; i += wg_size)
+  {
+    const int lx = i % O32_TILE_SIZE + HALO;
+    const int ly = i / O32_TILE_SIZE + HALO;
+    const int idx = ly * O32_TILE_W + lx;
+    const int gx = tile_x + (i % O32_TILE_SIZE);
+    const int gy = tile_y + (i / O32_TILE_SIZE);
+    if(gx < pc.width && gy < pc.height)
+    {
+      const float d = denom[idx];
+      output_buf[gy * pc.width + gx] =
+          float16_t(galosh_f16_rne((d > 1e-10f) ? (numer[idx] / d) : tile_in[idx]));
+    }
+  }
+}
