@@ -32,22 +32,33 @@ exposing and editing them is enough to tune the model.
 The model is never estimated on import, clip open, preview, thumbnail or
 export.  It is estimated from exactly one frame:
 
-- when the user presses **Set current frame for noise estimation** (the frame
-  currently shown in the viewer becomes the clip's stored noise frame), or
-- when GALOSH luma > 0 and no valid model exists, including a recipe paste
-  with luma > 0 but no **GALOSH Noise Model** payload.
+- when the user presses **Estimate noise** (the frame currently shown in the
+  viewer is used), or
+- when GALOSH luma > 0 and no valid model exists yet, including a recipe paste
+  with luma > 0 and no model payload.
 
-`alpha` and `sigma_sq` are exposed as editable fields after the first estimate
-or a recipe paste.  Editing them re-renders but keeps the model valid.
+`alpha` and `sigma_sq` are shown as values that can be edited by double-clicking
+them.  Editing re-renders but keeps the model valid.
 
-A valid model is invalidated and re-estimated from the stored noise frame when
-raw black/white levels, raw fixes, dual-ISO settings or the 1x3 anamorphic
-factor change.  If no model existed, those changes leave it unset.  The stored
-noise frame is per clip and session-only; `alpha`/`sigma_sq` are stored per clip
-in the session and copied by recipes only with the separate **GALOSH Noise
-Model** checkbox.
+A valid model is **not** invalidated by raw black/white levels, raw fixes,
+dual-ISO settings or the 1x3 anamorphic factor.  It survives clip reloads and
+export, and is only replaced by a new estimate or when another clip is loaded.
+`alpha`/`sigma_sq` are stored per clip in the session and copied by recipes with
+the **GALOSH** checkbox in the RAW Correction group.
+
+For Dual ISO clips the estimate decodes the frame before reading the DNG
+black/white levels, so it always sees the same normalized data as the render
+path (the first decode resolves the automatic exposure match).
 
 Estimation runs on the CPU, so the denoiser always consumes the same model.
+
+## DNG export
+
+Raw DNG export (current frame and clip) also runs GALOSH.  `dng_get_frame()`
+denoises the unpacked 16-bit Bayer buffer right after `applyLLRawProcObject()`,
+before the frame is compressed or packed, using the same clip model as the
+preview.  Non-DNG (rendered) exports go through the normal frame cache and were
+already covered.
 
 ## Full-resolution chroma
 
@@ -64,6 +75,10 @@ chroma ladder operates on the full-res lattice:
   final upsample and no `L_pixel` tent.
 
 The UI maps:
+
+The GPU backend is a global setting (**Edit > GALOSH GPU Acceleration**), not a
+per-clip one: it is on by default in builds with a usable Vulkan device and
+grayed out otherwise.
 
 - Luma `0..800` -> `luma = value/100`; 0 disables GALOSH, 100 = reference l=1.
 - Chroma `0..300` -> `chroma = value/100`; 100 = c=1, 300 = c=3.

@@ -75,6 +75,22 @@ int galosh_bayer_denoise(processingObject_t *processing,
                          float white_level,
                          uint64_t frame_index);
 
+/* Denoise a packed uint16 RAW Bayer frame in place (DNG export path).
+ *
+ * buf holds width*height samples at `bit_depth` bit depth.  The samples are
+ * shifted to the 16-bit scale used by galosh_bayer_denoise_ex(), denoised and
+ * converted back with rounding.  No-op unless galoshLuma > 0 and a valid clip
+ * model is present.  Returns 0 on success. */
+int galosh_bayer_denoise_uint16_ex(processingObject_t *processing,
+                                   uint16_t *buf,
+                                   int width, int height,
+                                   uint32_t cfa_pattern,
+                                   float black_level,
+                                   float white_level,
+                                   int bit_depth,
+                                   uint64_t frame_index,
+                                   int anamorphic_x);
+
 #ifdef __cplusplus
 }
 #endif

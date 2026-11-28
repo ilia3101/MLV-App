@@ -36,6 +36,8 @@
 #include "../mlv/llrawproc/llrawproc.h"
 #include "../mlv/mcraw/mcraw.h"
 #include "../mlv/macros.h"
+#include "../processing/galosh/galosh_bridge.h"
+#include "../mlv/video_mlv.h"
 
 #define IFD0_COUNT 41
 #define EXIF_IFD_COUNT 11
@@ -982,6 +984,30 @@ static void dng_reverse_byte_order(uint16_t * input_buffer, size_t buf_size)
 }
 
 /* build whole DNG frame (header + image), process image if needed and put to the dng struct ready to save */
+/* GALOSH runs last in the RAW pipeline, on the corrected Bayer mosaic, exactly
+ * as it does for the preview/export cache.  DNG output bypasses that cache, so
+ * apply it here before the frame is compressed/packed. */
+static void dng_apply_galosh(mlvObject_t * mlv_data, dngObject_t * dng_data,
+                             uint32_t frame_index)
+{
+    processingObject_t *p = mlv_data->processing;
+    if (!p || p->galoshLuma == 0 || !p->galoshNoiseValid)
+        return;
+
+    float black, white;
+    getMlvGaloshRawLevels(mlv_data, &black, &white);
+
+    galosh_bayer_denoise_uint16_ex(p,
+                                   dng_data->image_buf_unpacked,
+                                   mlv_data->RAWI.xRes,
+                                   mlv_data->RAWI.yRes,
+                                   mlv_data->RAWI.raw_info.cfa_pattern,
+                                   black, white,
+                                   mlv_data->llrawproc->dng_bit_depth,
+                                   (uint64_t)frame_index,
+                                   getMlvGaloshAnamorphicFactor(mlv_data));
+}
+
 static int dng_get_frame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_index, const char *prop_filename)
 {
     int ret = 0;
@@ -1051,6 +1077,7 @@ static int dng_get_frame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_
 
         /* apply low level raw processing to the unpacked_frame */
         applyLLRawProcObject(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked);
+        dng_apply_galosh(mlv_data, dng_data, frame_index);
 
         if (dng_data->raw_output_state == COMPRESSED_RAW || dng_data->raw_output_state == COMPRESSED_ORIG)
         {
@@ -1102,6 +1129,7 @@ static int dng_get_frame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_
 
                 /* apply low level raw processing to the unpacked_frame */
                 applyLLRawProcObject(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked);
+        dng_apply_galosh(mlv_data, dng_data, frame_index);
 
                 if(dng_data->raw_output_state == COMPRESSED_RAW)
                 {
@@ -1161,6 +1189,7 @@ static int dng_get_frame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_
 
                 /* apply low level raw processing to the unpacked_frame */
                 applyLLRawProcObject(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked);
+        dng_apply_galosh(mlv_data, dng_data, frame_index);
 
                 if(dng_data->raw_output_state == COMPRESSED_RAW)
                 {

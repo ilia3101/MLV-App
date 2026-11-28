@@ -411,6 +411,52 @@ int galosh_bayer_denoise(processingObject_t *processing,
                                    frame_index, 1);
 }
 
+int galosh_bayer_denoise_uint16_ex(processingObject_t *processing,
+                                   uint16_t *buf,
+                                   int width, int height,
+                                   uint32_t cfa_pattern,
+                                   float black_level,
+                                   float white_level,
+                                   int bit_depth,
+                                   uint64_t frame_index,
+                                   int anamorphic_x)
+{
+    if (!processing || !buf || width <= 0 || height <= 0) return 1;
+    if (processing->galoshLuma == 0) return 1;
+    if (!processing->galoshNoiseValid) return 1;
+
+    /* getMlvRawFrameFloat() presents the Bayer data on the 16-bit scale. */
+    int shift = 16 - bit_depth;
+    if (shift < 0) shift = 0;
+    if (shift > 15) shift = 15;
+
+    const size_t count = (size_t)width * (size_t)height;
+    float *frame = (float *)malloc(count * sizeof(float));
+    if (!frame) return 1;
+
+    const float inv = 1.0f / (float)(1 << shift);
+    for (size_t i = 0; i < count; ++i)
+        frame[i] = (float)(buf[i] << shift);
+
+    const int rc = galosh_bayer_denoise_ex(processing, frame, width, height,
+                                           cfa_pattern, black_level, white_level,
+                                           frame_index, anamorphic_x);
+
+    if (rc == 0)
+    {
+        for (size_t i = 0; i < count; ++i)
+        {
+            float v = frame[i] * inv;
+            if (v < 0.0f) v = 0.0f;
+            if (v > 65535.0f) v = 65535.0f;
+            buf[i] = (uint16_t)(v + 0.5f);
+        }
+    }
+
+    free(frame);
+    return rc;
+}
+
 void galosh_shutdown(void)
 {
     galosh_vulkan_shutdown();
