@@ -231,6 +231,12 @@ typedef struct {
 
 /* [B7g] VK_EXT_subgroup_size_control usable on this device (probed). */
 static int g_sg_ok = 0;
+/* [opt] native subgroup size (wave64 gate) */
+static uint32_t g_subgroup_size = 0;
+static int g_luma_sg = 0;        /* GALOSH_VK_LUMA_SG=1 opt-in */
+static int g_classic_fast = 0;   /* GALOSH_VK_LUMA_CLASSIC_FAST=1 */
+static int g_a1_fast = 0;        /* GALOSH_VK_A1_FAST=1 */
+static int g_a1_fast_td = 32, g_a1_fast_lds = 0, g_a1_fast_u = 0;
 
 /* Active kernels (full-res chroma only). Order = KID enum. */
 enum {
@@ -238,6 +244,8 @@ enum {
   K_LUT_BUILD, K_LUT_FIN, K_GAT_FWD, K_SIGMA_HIST, K_SIGMA_FIN, K_UNIFIED, K_NORMALIZE,
   K_DR_REDUCE, K_DR_FIN, K_DR_RREDUCE, K_DR_RFIN, K_DARK_SUB,
   K_PASS12, K_PASS12_W4, K_PASS12_SG,
+  K_PASS12_FAST,   /* [luma-classic-fast] register-resident classic P5 */
+  K_PASS12_SG64,   /* [wave64] native-64 pass12, no size-control needed */
   K_BOX2, K_BOX2_3P, K_K16, K_FASTUP,
   /* [fullres-chroma] fixed R=11/R=22 ladder */
   K_FWD_WHT_FULL, K_F16_TO_F32_4P, K_LOESS_R11,
@@ -262,6 +270,8 @@ static Kern g_k[K_COUNT] = {
   [K_PASS12]    = { "o32_pass12",                 2, 16 },
   [K_PASS12_W4] = { "o32_pass12_wht4",            2, 16 },
   [K_PASS12_SG] = { "o32_pass12_sg",              2, 16, .sg32 = 1 },
+  [K_PASS12_FAST]   = { "o32_pass12_fast",         2, 16 },   /* gated */
+  [K_PASS12_SG64]   = { "o32_pass12_sg64",         2, 16 },
   [K_BOX2]      = { "o32_box_downsample_2x",      2,  8 },
   [K_BOX2_3P]   = { "o32_box_downsample_2x_3p",   6,  8 },
   [K_K16]       = { "o32_k16_jbu_3p",             7, 12 },
@@ -734,6 +744,25 @@ static int galosh_vk_run(const float *input, float *output,
   /* --- instance / device (created once per process) --- */
   if(!g_dev)
   {
+  /* [opt] one-time gate parsing (explicit env wins over the app defaults) */
+  { const char *e = getenv("GALOSH_VK_LUMA_SG");
+    g_luma_sg = (e && e[0] == '1');
+    e = getenv("GALOSH_VK_LUMA_CLASSIC_FAST");
+    g_classic_fast = (e && e[0] == '1');
+    e = getenv("GALOSH_VK_A1_FAST");
+    g_a1_fast = (e && e[0] == '1');
+    const char *t = getenv("GALOSH_VK_A1_TD");
+    if(t) { int v = atoi(t);
+      if(v == 20 || v == 24 || v == 28 || v == 32) g_a1_fast_td = v; }
+    const char *l = getenv("GALOSH_VK_A1_LDS");
+    if(l) { int v = atoi(l);
+      if(v >= 0 && v <= 3) g_a1_fast_lds = v; }
+    const char *u = getenv("GALOSH_VK_A1_U");
+    g_a1_fast_u = (u && u[0] == '1' && (g_a1_fast_lds == 0 || g_a1_fast_lds == 3));
+    if((g_a1_fast_lds == 3 || g_a1_fast_u) && g_a1_fast_td != 32) g_a1_fast_td = 32;
+    if(g_verbose) fprintf(stderr, "[vk] gates: luma_sg=%d classic_fast=%d a1_fast=%d\n",
+                          g_luma_sg, g_classic_fast, g_a1_fast);
+  }
 #ifdef __APPLE__
   galosh_vk_prepare_macos_icd();
 #endif
@@ -790,6 +819,14 @@ static int galosh_vk_run(const float *input, float *output,
   g_pd = pds[di];
   vkGetPhysicalDeviceProperties(g_pd, &g_props);
   fprintf(stderr, "[vk] device[%u] = %s\n", di, g_props.deviceName);
+  {
+    VkPhysicalDeviceSubgroupProperties sgp = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+    VkPhysicalDeviceProperties2 p2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sgp };
+    vkGetPhysicalDeviceProperties2(g_pd, &p2);
+    g_subgroup_size = sgp.subgroupSize;
+  }
 
   if(!galosh_vk_supports_f16(g_pd))
   {
@@ -913,9 +950,39 @@ static int galosh_vk_run(const float *input, float *output,
     g_qpool = VK_NULL_HANDLE;
   }
 
+  /* [opt2/a1] swap the R11 LOESS kernel for the faster tile variant.  Same
+   * bindings/push constants; only the SPIR-V module changes. */
+  if(g_a1_fast)
+  {
+    const size_t tile_pix = (size_t)(g_a1_fast_td + 22) * (g_a1_fast_td + 22);
+    const size_t need = tile_pix * ((g_a1_fast_lds == 1 || g_a1_fast_lds == 2) ? 8u
+                                    : (g_a1_fast_lds == 3) ? 10u : 16u);
+    if(need > g_props.limits.maxComputeSharedMemorySize)
+    {
+      fprintf(stderr, "[vk] A1-fast tile needs %zu B LDS (device %u B); "
+                      "using integrated shader\n", need,
+              g_props.limits.maxComputeSharedMemorySize);
+      g_a1_fast = 0;
+    }
+  }
+  if(g_a1_fast)
+  {
+    static char a1_spv[128];
+    const char *suf = (g_a1_fast_lds == 0) ? "f" : (g_a1_fast_lds == 2) ? "s"
+                    : (g_a1_fast_lds == 3) ? "h" : "";
+    char usuf[8]; strcpy(usuf, suf); if(g_a1_fast_u) strcat(usuf, "u");
+    snprintf(a1_spv, sizeof(a1_spv),
+             "o32_loess_chroma_3p_tiled_r11_fast%d%s", g_a1_fast_td, usuf);
+    g_k[K_LOESS_R11].spv = a1_spv;
+    if(g_verbose)
+      fprintf(stderr, "[vk] A1-fast: R11 LOESS tile %d LDS %d -> %s\n",
+              g_a1_fast_td, g_a1_fast_lds, a1_spv);
+  }
+
   for(int i = 0; i < K_COUNT; i++)
   {
     if(g_k[i].sg32 && !g_sg_ok) continue;   /* [B7g] sg kernel needs the ext */
+    if(i == K_PASS12_FAST && !g_classic_fast) continue;  /* gated A/B variant */
     make_kernel(&g_k[i]);
     if(g_kernel_init_err) break;
   }
@@ -1006,8 +1073,15 @@ static int galosh_vk_run(const float *input, float *output,
    * device can pin subgroup size 32; GALOSH_SG=0 forces the classic. */
   const char *sg_env = getenv("GALOSH_SG");
   const int use_sg = g_sg_ok && !(sg_env && sg_env[0] == '0');
+  /* Priority: wave64 native > classic-fast > subgroup(cooperative) > classic. */
+  const int use_sg64 = (g_subgroup_size == 64) && g_luma_sg
+                       && !(sg_env && sg_env[0] == '0');
   const int kid_p12 = (wht_block == 4) ? K_PASS12_W4
-                                       : (use_sg ? K_PASS12_SG : K_PASS12);
+                    : use_sg64 ? K_PASS12_SG64
+                    : (g_classic_fast ? K_PASS12_FAST
+                      : (use_sg ? K_PASS12_SG : K_PASS12));
+  if(g_verbose) fprintf(stderr, "[vk] kid_p12=%d (sg64=%d classic_fast=%d sg=%d)\n",
+                        kid_p12, use_sg64, g_classic_fast, use_sg);
   const int kid_up  = upsample_fast ? K_FASTUP : K_K16;
   VkDescriptorSet s_p12      = SET(kid_p12, &L_cs, &L_cs_den);
 
@@ -1292,6 +1366,7 @@ int galosh_vulkan_available(void)
     for(int i = 0; i < K_COUNT; i++)
     {
       if(g_k[i].sg32) continue;   /* optional subgroup kernel */
+      if(i == K_PASS12_FAST) continue;  /* optional classic-fast kernel */
       snprintf(probe, sizeof(probe), "%s/%s.spv",
                g_shader_dir[0] ? g_shader_dir : "shaders", g_k[i].spv);
 #ifdef _WIN32

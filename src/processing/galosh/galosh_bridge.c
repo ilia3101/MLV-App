@@ -175,6 +175,9 @@ static void galosh_apply_platform_gates(void)
     /* Priority upstream: SG > classic-fast > canonical.  The host falls back
        automatically when the device has no native-64 subgroup. */
     galosh_set_default_env("GALOSH_VK_LUMA_SG", "1");
+    /* Fallback for devices without native-64 subgroups: the host's priority
+     * chain picks SG when eligible, otherwise this bit-exact classic variant. */
+    galosh_set_default_env("GALOSH_VK_LUMA_CLASSIC_FAST", "1");
     galosh_set_default_env("GALOSH_VK_A1_FAST", "1");
     galosh_set_default_env("GALOSH_VK_P0A_FAST", "1");
 #endif

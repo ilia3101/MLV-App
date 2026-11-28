@@ -1,0 +1,11 @@
+#version 450
+/* Opt-in fast R11 LOESS, TD=32, LDS=3, unroll=0, f16den=0. */
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : enable
+
+#define LOESS_TD 32
+#define LOESS_F16DEN 0
+#define LOESS_LDS 3
+#define LOESS_UNROLL 0
+#include "galosh_loess_r11_fast_body.glsl"
