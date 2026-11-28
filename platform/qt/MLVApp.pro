@@ -69,8 +69,10 @@ macx{
         QMAKE_CC = /usr/local/opt/llvm/bin/clang
         QMAKE_CXX = /usr/local/opt/llvm/bin/clang++
         QMAKE_LINK = /usr/local/opt/llvm/bin/clang++
-        QMAKE_CFLAGS += -fopenmp -ftree-vectorize
+        QMAKE_CFLAGS += -fopenmp -ftree-vectorize -mavx2 -mfma
         QMAKE_CXXFLAGS += -fopenmp -std=c++15 -ftree-vectorize
+        # GALOSH full-res LOESS: clang needs -mavx2 for the 256-bit vector ABI
+        # (GCC builds get the same kernel via scoped target attributes).
         INCLUDEPATH += -I/usr/local/opt/llvm/include
         LIBS += -L/usr/local/opt/llvm/lib -lomp -lc++ -lc++abi -L/usr/local/opt/openssl/lib -lssl
         QMAKE_MACOSX_DEPLOYMENT_TARGET = 10.8
@@ -222,6 +224,8 @@ SOURCES += \
     FcpxmlAssistantDialog.cpp \
     FcpxmlSelectDialog.cpp \
     ../../src/processing/denoiser/denoiser_2d_median.c \
+    ../../src/processing/galosh/galosh_bridge.c \
+    ../../src/processing/galosh/galosh_vulkan.c \
     ReceiptCopyMaskDialog.cpp \
     UserManualDialog.cpp \
     QRecentFilesMenu.cpp \
@@ -350,6 +354,9 @@ HEADERS += MainWindow.h \
     ../../src/processing/image_profile.h \
     ../../src/processing/cube_lut.h \
     ../../src/processing/denoiser/denoiser_2d_median.h \
+    ../../src/processing/galosh/galosh_bridge.h \
+    ../../src/processing/galosh/galosh_vulkan.h \
+    ../../src/processing/galosh/galosh_cpu.h \
     ClipInformation.h \
     InfoDialog.h \
     MyApplication.h \

@@ -49,6 +49,13 @@ ReceiptSettings::ReceiptSettings()
     m_rbfDenoiserLuma = 0;
     m_rbfDenoiserChroma = 0;
     m_rbfDenoiserRange = 40;
+    m_galoshLuma = 0;
+    m_galoshChroma = 100;
+    m_galoshChromaPreserve = 25;
+    m_galoshFast = false;
+    m_galoshAlpha = 0.0f;
+    m_galoshSigmaSq = 0.0f;
+    m_galoshNoiseValid = false;
     m_grainStrength = 0;
     m_grainLumaWeight = 0;
     m_highlightReconstruction = false;

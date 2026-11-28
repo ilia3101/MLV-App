@@ -38,6 +38,9 @@
 #include <omp.h>
 #endif
 
+#include "../../src/processing/galosh/galosh_bridge.h"
+#include "../../src/processing/galosh/galosh_vulkan.h"
+
 #ifdef Q_OS_MACX
 #include "AvfLibWrapper.h"
 #include "MainWindow.h"
@@ -107,6 +110,7 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
 {
     //Change working directory for C part
     chdir( QCoreApplication::applicationDirPath().toLatin1().data() );
+    galosh_vulkan_set_shader_dir( "galosh_shaders" );
 
     //Enable color management for macOS
     auto format = QSurfaceFormat::defaultFormat();
@@ -126,6 +130,7 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     m_fpsOverride = false;
     m_inOpeningProcess = false;
     m_setSliders = false;
+    m_galoshGpuEnabled = true;
     m_zoomTo100Center = false;
     m_zoomModeChanged = false;
     m_tryToSyncAudio = false;
@@ -235,6 +240,8 @@ MainWindow::~MainWindow()
     m_pRenderThread->stop();
     while( !m_pRenderThread->isFinished() ) {}
     delete m_pRenderThread;
+
+    galosh_shutdown();
 
     //Save settings
     writeSettings();
@@ -1555,6 +1562,17 @@ void MainWindow::initLib( void )
     /* Link video with processing settings */
     setMlvProcessing( m_pMlvObject, m_pProcessingObject );
     processingSetImageProfile(m_pProcessingObject, PROFILE_TONEMAPPED);
+
+    /* GALOSH GPU acceleration is a global setting: gray the action out when
+     * this build has no usable backend and fall back to the CPU backend. */
+    {
+        const bool gpuAvailable = galoshGpuAvailable();
+        m_galoshGpuEnabled = gpuAvailable && m_galoshGpuEnabled;
+        ui->actionGaloshGpuAcceleration->setEnabled( gpuAvailable );
+        ui->actionGaloshGpuAcceleration->setChecked( m_galoshGpuEnabled );
+        galoshApplyBackend();
+    }
+
     /* Limit frame cache to MAX_RAM size */
     setMlvRawCacheLimitMegaBytes( m_pMlvObject, m_cacheSizeMB );
     /* Use AMaZE */
@@ -1581,7 +1599,7 @@ void MainWindow::readSettings()
     if( set.value( "dragFrameMode", true ).toBool() ) ui->actionDropFrameMode->setChecked( true );
     if( set.value( "audioOutput", true ).toBool() ) ui->actionAudioOutput->setChecked( true );
     if( set.value( "zebras", false ).toBool() ) ui->actionShowZebras->setChecked( true );
-    ui->actionFastOpen->setChecked( set.value( "fastOpen", true ).toBool() );
+    ui->actionFastOpen->setChecked( set.value( "fastOpen", true ).toBool() );    m_galoshGpuEnabled = set.value( "galoshGpuAcceleration", true ).toBool();
     m_lastExportPath = set.value( "lastExportPath", QDir::homePath() ).toString();
     m_lastMlvOpenFileName = set.value( "lastMlvFileName", QDir::homePath() ).toString();
     m_lastSessionFileName = set.value( "lastSessionFileName", QDir::homePath() ).toString();
@@ -1691,6 +1709,7 @@ void MainWindow::writeSettings()
     set.setValue( "exportDebayerMode", m_exportDebayerMode );
     set.setValue( "previewMode", m_previewMode );
     set.setValue( "caching", ui->actionCaching->isChecked() );
+    set.setValue( "galoshGpuAcceleration", m_galoshGpuEnabled );
     set.setValue( "resizeEnable", m_resizeFilterEnabled );
     set.setValue( "resizeWidth", m_resizeWidth );
     set.setValue( "resizeHeight", m_resizeHeight );
@@ -3779,7 +3798,6 @@ void MainWindow::openSession(QString fileNameSession)
                     {
                         mark = Rxml.attributes().value( "mark" ).toUShort();
                     }
-
                     if( QFile( fileName ).exists() )
                     {
                         //Save last file name
@@ -4042,6 +4060,13 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
     receipt->setDualIsoPattern( 0 );
     receipt->setDualIsoEvCorrection( 1 );
     receipt->setDualIsoBlackDelta( -1 );
+
+    /* Legacy receipts have no GALOSH model fields; do not inherit a stale
+     * model from a previously loaded receipt.  The noise frame is a clip
+     * attribute and is intentionally left untouched. */
+    receipt->setGaloshAlpha( 0.0f );
+    receipt->setGaloshSigmaSq( 0.0f );
+    receipt->setGaloshNoiseValid( false );
 
     //Read tags
     while( !Rxml->atEnd() && !Rxml->isEndElement() )
@@ -4326,6 +4351,41 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
         else if( Rxml->isStartElement() && Rxml->name() == QString( "rbfDenoiserRange" ) )
         {
             receipt->setRbfDenoiserRange( Rxml->readElementText().toInt() );
+            Rxml->readNext();
+        }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "galoshLuma" ) )
+        {
+            receipt->setGaloshLuma( Rxml->readElementText().toInt() );
+            Rxml->readNext();
+        }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "galoshChroma" ) )
+        {
+            receipt->setGaloshChroma( Rxml->readElementText().toInt() );
+            Rxml->readNext();
+        }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "galoshChromaPreserve" ) )
+        {
+            receipt->setGaloshChromaPreserve( Rxml->readElementText().toInt() );
+            Rxml->readNext();
+        }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "galoshFast" ) )
+        {
+            receipt->setGaloshFast( (bool)Rxml->readElementText().toInt() );
+            Rxml->readNext();
+        }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "galoshAlpha" ) )
+        {
+            receipt->setGaloshAlpha( Rxml->readElementText().toFloat() );
+            Rxml->readNext();
+        }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "galoshSigmaSq" ) )
+        {
+            receipt->setGaloshSigmaSq( Rxml->readElementText().toFloat() );
+            Rxml->readNext();
+        }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "galoshNoiseValid" ) )
+        {
+            receipt->setGaloshNoiseValid( (bool)Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "grainStrength" ) )
@@ -4662,6 +4722,13 @@ void MainWindow::writeXmlElementsToFile(QXmlStreamWriter *xmlWriter, ReceiptSett
     xmlWriter->writeTextElement( "rbfDenoiserLuma",         QString( "%1" ).arg( receipt->rbfDenoiserLuma() ) );
     xmlWriter->writeTextElement( "rbfDenoiserChroma",       QString( "%1" ).arg( receipt->rbfDenoiserChroma() ) );
     xmlWriter->writeTextElement( "rbfDenoiserRange",        QString( "%1" ).arg( receipt->rbfDenoiserRange() ) );
+    xmlWriter->writeTextElement( "galoshLuma",              QString( "%1" ).arg( receipt->galoshLuma() ) );
+    xmlWriter->writeTextElement( "galoshChroma",            QString( "%1" ).arg( receipt->galoshChroma() ) );
+    xmlWriter->writeTextElement( "galoshChromaPreserve",    QString( "%1" ).arg( receipt->galoshChromaPreserve() ) );
+    xmlWriter->writeTextElement( "galoshFast",              QString( "%1" ).arg( receipt->galoshFast() ) );
+    xmlWriter->writeTextElement( "galoshAlpha",             QString::number( receipt->galoshAlpha(), 'g', 9 ) );
+    xmlWriter->writeTextElement( "galoshSigmaSq",           QString::number( receipt->galoshSigmaSq(), 'g', 9 ) );
+    xmlWriter->writeTextElement( "galoshNoiseValid",        QString( "%1" ).arg( receipt->galoshNoiseValid() ? 1 : 0 ) );
     xmlWriter->writeTextElement( "grainStrength",           QString( "%1" ).arg( receipt->grainStrength() ) );
     xmlWriter->writeTextElement( "grainLumaWeight",         QString( "%1" ).arg( receipt->grainLumaWeight() ) );
     xmlWriter->writeTextElement( "rawFixesEnabled",         QString( "%1" ).arg( receipt->rawFixesEnabled() ) );
@@ -4922,6 +4989,13 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     ui->horizontalSliderRbfDenoiseChroma->setValue( receipt->rbfDenoiserChroma() );
     ui->horizontalSliderRbfDenoiseRange->setValue( receipt->rbfDenoiserRange() );
 
+    ui->horizontalSliderGaloshLuma->setValue( receipt->galoshLuma() );
+    ui->horizontalSliderGaloshChroma->setValue( receipt->galoshChroma() );
+    ui->horizontalSliderGaloshChromaPreserve->setValue( receipt->galoshChromaPreserve() );
+    ui->checkBoxGaloshFast->setChecked( receipt->galoshFast() );
+    galoshApplyBackend();
+    updateGaloshUiState();
+
     ui->horizontalSliderGrainStrength->setValue( receipt->grainStrength() );
     ui->horizontalSliderGrainLumaWeight->setValue( receipt->grainLumaWeight() );
 
@@ -5151,7 +5225,32 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     ui->checkBoxVidstabTripod->setChecked( receipt->vidStabTripod() );
     on_checkBoxVidstabTripod_toggled( receipt->vidStabTripod() );
 
+    if( m_pMlvObject )
+    {
+        resetMlvCache( m_pMlvObject );
+        resetMlvCachedFrame( m_pMlvObject );
+    }
+
+    /* resetMlvCache() drops the GALOSH model.  A receipt/session may carry a
+     * valid model, so restore it after the cache reset.  A paste with luma > 0
+     * and no model is estimated below (but never during import/open). */
+    if( m_pProcessingObject )
+    {
+        if( receipt->galoshNoiseValid() )
+        {
+            processingSetGaloshNoiseModel( m_pProcessingObject,
+                                           receipt->galoshAlpha(),
+                                           receipt->galoshSigmaSq() );
+        }
+        else
+        {
+            processingResetGaloshNoise( m_pProcessingObject );
+        }
+    }
+
     m_setSliders = false;
+    updateGaloshUiState();
+    galoshMaybeEstimateNoiseModel( receipt );
 }
 
 void MainWindow::resetSliders( void )
@@ -5230,6 +5329,22 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
     receipt->setRbfDenoiserLuma( ui->horizontalSliderRbfDenoiseLuma->value() );
     receipt->setRbfDenoiserChroma( ui->horizontalSliderRbfDenoiseChroma->value() );
     receipt->setRbfDenoiserRange( ui->horizontalSliderRbfDenoiseRange->value() );
+    receipt->setGaloshLuma( ui->horizontalSliderGaloshLuma->value() );
+    receipt->setGaloshChroma( ui->horizontalSliderGaloshChroma->value() );
+    receipt->setGaloshChromaPreserve( ui->horizontalSliderGaloshChromaPreserve->value() );
+    receipt->setGaloshFast( ui->checkBoxGaloshFast->isChecked() );
+    if( m_pProcessingObject && m_pProcessingObject->galoshNoiseValid )
+    {
+        receipt->setGaloshAlpha( m_pProcessingObject->galoshAlpha );
+        receipt->setGaloshSigmaSq( m_pProcessingObject->galoshSigmaSq );
+        receipt->setGaloshNoiseValid( true );
+    }
+    else
+    {
+        receipt->setGaloshAlpha( 0.0f );
+        receipt->setGaloshSigmaSq( 0.0f );
+        receipt->setGaloshNoiseValid( false );
+    }
     receipt->setGrainStrength( ui->horizontalSliderGrainStrength->value() );
     receipt->setGrainLumaWeight( ui->horizontalSliderGrainLumaWeight->value() );
 
@@ -5360,6 +5475,16 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
     if( paste && cdui->checkBoxDenoise->isChecked() )    receiptTarget->setRbfDenoiserLuma( receiptSource->rbfDenoiserLuma() );
     if( paste && cdui->checkBoxDenoise->isChecked() )    receiptTarget->setRbfDenoiserChroma( receiptSource->rbfDenoiserChroma() );
     if( paste && cdui->checkBoxDenoise->isChecked() )    receiptTarget->setRbfDenoiserRange( receiptSource->rbfDenoiserRange() );
+    if( paste && cdui->checkBoxGalosh->isChecked() )
+    {
+        receiptTarget->setGaloshLuma( receiptSource->galoshLuma() );
+        receiptTarget->setGaloshChroma( receiptSource->galoshChroma() );
+        receiptTarget->setGaloshChromaPreserve( receiptSource->galoshChromaPreserve() );
+        receiptTarget->setGaloshFast( receiptSource->galoshFast() );
+        receiptTarget->setGaloshAlpha( receiptSource->galoshAlpha() );
+        receiptTarget->setGaloshSigmaSq( receiptSource->galoshSigmaSq() );
+        receiptTarget->setGaloshNoiseValid( receiptSource->galoshNoiseValid() );
+    }
     if( paste && cdui->checkBoxGrain->isChecked() )      receiptTarget->setGrainStrength( receiptSource->grainStrength() );
     if( paste && cdui->checkBoxGrain->isChecked() )      receiptTarget->setGrainLumaWeight( receiptSource->grainLumaWeight() );
 
@@ -5563,6 +5688,13 @@ void MainWindow::addClipToExportQueue(int row, QString fileName)
     receipt->setRbfDenoiserLuma( GET_RECEIPT( row )->rbfDenoiserLuma() );
     receipt->setRbfDenoiserChroma( GET_RECEIPT( row )->rbfDenoiserChroma() );
     receipt->setRbfDenoiserRange( GET_RECEIPT( row )->rbfDenoiserRange() );
+    receipt->setGaloshLuma( GET_RECEIPT( row )->galoshLuma() );
+    receipt->setGaloshChroma( GET_RECEIPT( row )->galoshChroma() );
+    receipt->setGaloshChromaPreserve( GET_RECEIPT( row )->galoshChromaPreserve() );
+    receipt->setGaloshFast( GET_RECEIPT( row )->galoshFast() );
+    receipt->setGaloshAlpha( GET_RECEIPT( row )->galoshAlpha() );
+    receipt->setGaloshSigmaSq( GET_RECEIPT( row )->galoshSigmaSq() );
+    receipt->setGaloshNoiseValid( GET_RECEIPT( row )->galoshNoiseValid() );
     receipt->setGrainStrength( GET_RECEIPT( row )->grainStrength() );
     receipt->setGrainLumaWeight( GET_RECEIPT( row )->grainLumaWeight() );
 
@@ -6536,6 +6668,227 @@ void MainWindow::on_horizontalSliderRbfDenoiseRange_valueChanged(int position)
     m_frameChanged = true;
 }
 
+void MainWindow::updateGaloshUiState( void )
+{
+    if( !m_pProcessingObject ) return;
+
+    const bool valid = m_pProcessingObject->galoshNoiseValid;
+    const bool loaded = ( m_fileLoaded && m_pMlvObject );
+    const bool lumaOn = ui->horizontalSliderGaloshLuma->value() > 0;
+    const bool chromaOn = lumaOn && ui->horizontalSliderGaloshChroma->value() > 0;
+
+    /* Sliders and their value labels stay enabled at all times so values can be
+     * preset and double-click editing keeps working while the control is
+     * inactive; a grayed-out label colour shows what currently takes effect. */
+    const QString off = QStringLiteral( "color: gray;" );
+    const QString on = QString();
+    ui->label_GaloshChromaText->setStyleSheet( lumaOn ? on : off );
+    ui->label_GaloshChroma->setStyleSheet( lumaOn ? on : off );
+    ui->label_GaloshChromaPreserveText->setStyleSheet( chromaOn ? on : off );
+    ui->label_GaloshChromaPreserve->setStyleSheet( chromaOn ? on : off );
+
+    /* Alpha/Sigma read "Not estimated" until a model exists. */
+    const QString valueStyle = valid ? QString() : off;
+    ui->label_GaloshAlphaText->setStyleSheet( valueStyle );
+    ui->label_GaloshAlpha->setStyleSheet( valueStyle );
+    ui->label_GaloshSigmaText->setStyleSheet( valueStyle );
+    ui->label_GaloshSigma->setStyleSheet( valueStyle );
+    ui->label_GaloshAlpha->setText( valid
+        ? QString::number( m_pProcessingObject->galoshAlpha, 'g', 9 )
+        : tr( "Not estimated" ) );
+    ui->label_GaloshSigma->setText( valid
+        ? QString::number( m_pProcessingObject->galoshSigmaSq, 'g', 9 )
+        : tr( "Not estimated" ) );
+
+    ui->pushButtonGaloshNoiseFrame->setEnabled( loaded );
+}
+
+void MainWindow::galoshStoreModelInReceipt( ReceiptSettings *receipt )
+{
+    if( !receipt ) return;
+    if( m_pProcessingObject && m_pProcessingObject->galoshNoiseValid )
+    {
+        receipt->setGaloshAlpha( m_pProcessingObject->galoshAlpha );
+        receipt->setGaloshSigmaSq( m_pProcessingObject->galoshSigmaSq );
+        receipt->setGaloshNoiseValid( true );
+    }
+    else
+    {
+        receipt->setGaloshAlpha( 0.0f );
+        receipt->setGaloshSigmaSq( 0.0f );
+        receipt->setGaloshNoiseValid( false );
+    }
+}
+
+/* GPU backend availability: compile-time gate first (no Vulkan probe at all in
+ * CPU-only builds), then a runtime device check. */
+bool MainWindow::galoshGpuAvailable( void )
+{
+#ifdef GALOSH_VULKAN
+    return galosh_vulkan_available() != 0;
+#else
+    return false;
+#endif
+}
+
+void MainWindow::galoshApplyBackend( void )
+{
+    if( !m_pProcessingObject ) return;
+    const bool gpu = m_galoshGpuEnabled && galoshGpuAvailable();
+    processingSetGaloshBackend( m_pProcessingObject,
+                                gpu ? GALOSH_BACKEND_GPU : GALOSH_BACKEND_CPU );
+}
+
+/* Estimate the clip model from the frame currently shown in the viewer. */
+void MainWindow::galoshEstimateNoiseModel( ReceiptSettings *receipt )
+{
+    if( !m_fileLoaded || !m_pMlvObject || !m_pProcessingObject ) return;
+    if( SESSION_CLIP_COUNT <= 0 ) return;
+    if( !receipt ) receipt = ACTIVE_RECEIPT;
+
+    /* The estimator reads the raw frame through the same cache the render
+     * thread uses. */
+    ui->actionPlay->setChecked( false );
+    while( !m_pRenderThread->isIdle() ) QThread::msleep( 1 );
+
+    const uint64_t frame = (uint64_t)ui->horizontalSliderPosition->value();
+
+    QApplication::setOverrideCursor( Qt::WaitCursor );
+    const int rc = galoshEstimateNoiseModelFromFrame( m_pMlvObject, frame );
+    QApplication::restoreOverrideCursor();
+
+    if( rc == 0 )
+    {
+        galoshStoreModelInReceipt( receipt );
+        resetMlvRenderCache( m_pMlvObject );
+        resetMlvCachedFrame( m_pMlvObject );
+        m_frameChanged = true;
+    }
+
+    updateGaloshUiState();
+}
+
+void MainWindow::galoshMaybeEstimateNoiseModel( ReceiptSettings *receipt )
+{
+    if( !m_fileLoaded || !m_pMlvObject || !m_pProcessingObject ) return;
+    if( SESSION_CLIP_COUNT <= 0 ) return;
+    if( m_setSliders || m_inOpeningProcess ) return;
+    if( m_pProcessingObject->galoshLuma == 0 ) return;
+    if( m_pProcessingObject->galoshNoiseValid ) return;
+    galoshEstimateNoiseModel( receipt );
+}
+
+/* Manual model edit from the double-click value dialogs. */
+void MainWindow::galoshApplyModelEdit( bool alphaField, double value )
+{
+    if( !m_pProcessingObject || !m_pProcessingObject->galoshNoiseValid ) return;
+
+    float alpha = m_pProcessingObject->galoshAlpha;
+    float sigma = m_pProcessingObject->galoshSigmaSq;
+    if( alphaField )
+    {
+        if( !( value > 0.0 ) ) return;
+        alpha = (float)value;
+    }
+    else
+    {
+        if( !( value >= 0.0 ) ) return;
+        sigma = (float)value;
+    }
+
+    processingSetGaloshNoiseModel( m_pProcessingObject, alpha, sigma );
+    if( SESSION_CLIP_COUNT > 0 ) galoshStoreModelInReceipt( ACTIVE_RECEIPT );
+    updateGaloshUiState();
+
+    if( m_pMlvObject )
+    {
+        resetMlvRenderCache( m_pMlvObject );
+        resetMlvCachedFrame( m_pMlvObject );
+        m_frameChanged = true;
+    }
+}
+
+void MainWindow::on_pushButtonGaloshNoiseFrame_clicked()
+{
+    if( !m_fileLoaded || !m_pMlvObject || SESSION_CLIP_COUNT <= 0 ) return;
+    galoshEstimateNoiseModel( ACTIVE_RECEIPT );
+}
+
+void MainWindow::on_label_GaloshAlpha_doubleClicked()
+{
+    if( !m_pProcessingObject || !m_pProcessingObject->galoshNoiseValid ) return;
+
+    EditSliderValueDialog editValue;
+    editValue.autoSetup( 1e-8, 1.0, 1e-7, 9,
+                         m_pProcessingObject->galoshAlpha, ui->label_GaloshAlpha );
+    if( editValue.exec() == QDialog::Accepted )
+        galoshApplyModelEdit( true, editValue.getValue() );
+}
+
+void MainWindow::on_label_GaloshSigma_doubleClicked()
+{
+    if( !m_pProcessingObject || !m_pProcessingObject->galoshNoiseValid ) return;
+
+    EditSliderValueDialog editValue;
+    editValue.autoSetup( 0.0, 1.0, 1e-9, 9,
+                         m_pProcessingObject->galoshSigmaSq, ui->label_GaloshSigma );
+    if( editValue.exec() == QDialog::Accepted )
+        galoshApplyModelEdit( false, editValue.getValue() );
+}
+
+void MainWindow::galoshSettingsChanged( void )
+{
+    /* Luma/chroma/preserve/Fast only change how the clip model is applied, not
+     * the model itself.  Keep the model and re-render. */
+    if( m_pMlvObject && !m_setSliders )
+    {
+        resetMlvRenderCache( m_pMlvObject );
+        resetMlvCachedFrame( m_pMlvObject );
+    }
+    m_frameChanged = true;
+}
+
+void MainWindow::on_horizontalSliderGaloshLuma_valueChanged(int position)
+{
+    processingSetGaloshLuma( m_pProcessingObject, position );
+    ui->label_GaloshLuma->setText( QString("%1").arg( position ) );
+    updateGaloshUiState();
+    if( position > 0 )
+    {
+        galoshMaybeEstimateNoiseModel( SESSION_CLIP_COUNT > 0 ? ACTIVE_RECEIPT : NULL );
+    }
+    galoshSettingsChanged();
+}
+
+void MainWindow::on_horizontalSliderGaloshChroma_valueChanged(int position)
+{
+    processingSetGaloshChroma( m_pProcessingObject, position );
+    ui->label_GaloshChroma->setText( QString("%1").arg( position ) );
+    updateGaloshUiState();
+    galoshSettingsChanged();
+}
+
+void MainWindow::on_horizontalSliderGaloshChromaPreserve_valueChanged(int position)
+{
+    processingSetGaloshChromaPreserve( m_pProcessingObject, position );
+    ui->label_GaloshChromaPreserve->setText( QString::number( position / 100.0, 'f', 2 ) );
+    galoshSettingsChanged();
+}
+
+void MainWindow::on_checkBoxGaloshFast_clicked(bool checked)
+{
+    processingSetGaloshFast( m_pProcessingObject, checked ? 1 : 0 );
+    galoshSettingsChanged();
+}
+
+void MainWindow::on_actionGaloshGpuAcceleration_toggled(bool checked)
+{
+    m_galoshGpuEnabled = checked;
+    galoshApplyBackend();
+    galoshSettingsChanged();
+}
+
+
 void MainWindow::on_horizontalSliderGrainStrength_valueChanged(int position)
 {
     processingSetGrainStrength( m_pProcessingObject, position );
@@ -6649,6 +7002,7 @@ void MainWindow::on_horizontalSliderRawWhite_valueChanged(int position)
 
     while( !m_pRenderThread->isIdle() ) QThread::msleep(1);
 
+
     /* Set mlv raw white level to the slider value */
     setMlvWhiteLevel( m_pMlvObject, position );
     /* Set processing white level with correction */
@@ -6681,6 +7035,7 @@ void MainWindow::on_horizontalSliderRawBlack_valueChanged(int position)
     }
 
     while( !m_pRenderThread->isIdle() ) QThread::msleep(1);
+
 
     /* Set mlv raw white level to the slider value */
     setMlvBlackLevel( m_pMlvObject, rawBlack );
@@ -6962,6 +7317,27 @@ void MainWindow::on_horizontalSliderRbfDenoiseRange_doubleClicked()
 {
     ReceiptSettings *sliders = new ReceiptSettings(); //default
     ui->horizontalSliderRbfDenoiseRange->setValue( sliders->rbfDenoiserRange() );
+    delete sliders;
+}
+
+void MainWindow::on_horizontalSliderGaloshChromaPreserve_doubleClicked()
+{
+    ReceiptSettings *sliders = new ReceiptSettings(); //default
+    ui->horizontalSliderGaloshChromaPreserve->setValue( sliders->galoshChromaPreserve() );
+    delete sliders;
+}
+
+void MainWindow::on_horizontalSliderGaloshLuma_doubleClicked()
+{
+    ReceiptSettings *sliders = new ReceiptSettings(); //default
+    ui->horizontalSliderGaloshLuma->setValue( sliders->galoshLuma() );
+    delete sliders;
+}
+
+void MainWindow::on_horizontalSliderGaloshChroma_doubleClicked()
+{
+    ReceiptSettings *sliders = new ReceiptSettings(); //default
+    ui->horizontalSliderGaloshChroma->setValue( sliders->galoshChroma() );
     delete sliders;
 }
 
@@ -8596,6 +8972,31 @@ void MainWindow::on_label_RbfDenoiseRange_doubleClicked()
     ui->horizontalSliderRbfDenoiseRange->setValue( editSlider.getValue() );
 }
 
+void MainWindow::on_label_GaloshChromaPreserve_doubleClicked()
+{
+    EditSliderValueDialog editSlider;
+    editSlider.autoSetup( ui->horizontalSliderGaloshChromaPreserve,
+                          ui->label_GaloshChromaPreserve, 0.01, 2, 100.0 );
+    editSlider.exec();
+    ui->horizontalSliderGaloshChromaPreserve->setValue( editSlider.getValue() );
+}
+
+void MainWindow::on_label_GaloshLuma_doubleClicked()
+{
+    EditSliderValueDialog editSlider;
+    editSlider.autoSetup( ui->horizontalSliderGaloshLuma, ui->label_GaloshLuma, 1.0, 0, 1.0 );
+    editSlider.exec();
+    ui->horizontalSliderGaloshLuma->setValue( editSlider.getValue() );
+}
+
+void MainWindow::on_label_GaloshChroma_doubleClicked()
+{
+    EditSliderValueDialog editSlider;
+    editSlider.autoSetup( ui->horizontalSliderGaloshChroma, ui->label_GaloshChroma, 1.0, 0, 1.0 );
+    editSlider.exec();
+    ui->horizontalSliderGaloshChroma->setValue( editSlider.getValue() );
+}
+
 //DoubleClick on GrainStrength Label
 void MainWindow::on_label_GrainStrength_doubleClicked()
 {
@@ -9444,8 +9845,6 @@ void MainWindow::on_checkBoxRawFixEnable_clicked(bool checked)
     //Ensure some processing inside raw_processing.c is also disabled for Dual ISO when unchecked
     llrpSetDualIsoMode( m_pMlvObject, (int)( checked && toolButtonDualIsoCurrentIndex() ) );
 
-    resetMlvCache( m_pMlvObject );
-    resetMlvCachedFrame( m_pMlvObject );
     m_frameChanged = true;
 
     //Set GUI elements
@@ -9506,6 +9905,10 @@ void MainWindow::on_checkBoxRawFixEnable_clicked(bool checked)
     ui->label_RawWhiteVal->setEnabled( checked );
     on_horizontalSliderRawBlack_valueChanged( ui->horizontalSliderRawBlack->value() );
     on_horizontalSliderRawWhite_valueChanged( ui->horizontalSliderRawWhite->value() );
+
+    /* Raw fixes change the Bayer data; re-render but keep the clip model. */
+    resetMlvCache( m_pMlvObject );
+    resetMlvCachedFrame( m_pMlvObject );
 }
 
 //En-/disable all LUT processing
@@ -10606,7 +11009,22 @@ void MainWindow::on_comboBoxHStretch_currentIndexChanged(int index)
 //Input of Stretch Height (vertical) Factor
 void MainWindow::on_comboBoxVStretch_currentIndexChanged(int index)
 {
-    Q_UNUSED( index );
+    /* The "0.33x" height-stretch option is the manual 1x3 marker.  It makes
+     * the viewer scale horizontally by 3x, so run GALOSH on a 3x horizontally
+     * upsampled Bayer grid to keep its spatial model isotropic after stretch. */
+    const uint8_t anamorphicX = ( index == 3 ) ? 3 : 1;
+    if( m_pProcessingObject && m_pProcessingObject->galoshAnamorphicX != anamorphicX )
+    {
+        processingSetGaloshAnamorphicX( m_pProcessingObject, anamorphicX );
+        if( m_pMlvObject && !m_setSliders && !m_inOpeningProcess )
+        {
+            /* Changing the factor changes the grid GALOSH runs on; re-render,
+             * but keep the clip model (it is only replaced by an estimate). */
+            resetMlvRenderCache( m_pMlvObject );
+            resetMlvCachedFrame( m_pMlvObject );
+        }
+    }
+
     m_pGradientElement->setStrechFactorY( getVerticalStretchFactor(false) );
     if( !m_inOpeningProcess && !m_setSliders ) on_horizontalSliderVignetteRadius_valueChanged( ui->horizontalSliderVignetteRadius->value() );
     resultingResolution();

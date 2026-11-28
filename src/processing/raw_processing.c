@@ -177,6 +177,13 @@ processingObject_t * initProcessingObject()
     processingSetRbfDenoiserLuma(processing, 0);
     processingSetRbfDenoiserChroma(processing, 0);
     processingSetRbfDenoiserRange(processing, 40);
+    processingSetGaloshLuma(processing, 0);
+    processingSetGaloshChroma(processing, 100);
+    processingSetGaloshChromaPreserve(processing, 25);
+    processingSetGaloshBackend(processing, 0);
+    processingSetGaloshFast(processing, 0);
+    processingSetGaloshAnamorphicX(processing, 0);
+    processingResetGaloshNoise(processing);
     processingUseCamMatrix(processing);
     processingAllowCreativeAdjustments(processing);
     processingSetGCurve(processing, 0, NULL, NULL, 0);
@@ -263,6 +270,18 @@ void processingSetImageProfile(processingObject_t * processing, int imageProfile
 }
 
 /* Takes those matrices I learned about on the forum */
+void processingSetGaloshNoiseModel(processingObject_t * processing,
+                                   float alpha, float sigma_sq)
+{
+    if( !processing ) return;
+    if( !isfinite( alpha ) || !( alpha > 0.0f ) ) return;
+    if( !isfinite( sigma_sq ) || sigma_sq < 0.0f ) return;
+
+    processing->galoshAlpha = alpha;
+    processing->galoshSigmaSq = sigma_sq;
+    processing->galoshNoiseValid = 1;
+}
+
 void processingSetCamMatrix(processingObject_t * processing, double * camMatrix, double * camMatrixA)
 {
     memcpy(processing->cam_matrix, camMatrix, sizeof(double) * 9);

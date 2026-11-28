@@ -25,6 +25,7 @@ ReceiptCopyMaskDialog::ReceiptCopyMaskDialog(QWidget *parent) :
     connect( ui->checkBoxPatternNoise, SIGNAL(clicked(bool)), this, SLOT(checkBoxRawCorrectionState()) );
     connect( ui->checkBoxRawBlackLevel, SIGNAL(clicked(bool)), this, SLOT(checkBoxRawCorrectionState()) );
     connect( ui->checkBoxRawWhiteLevel, SIGNAL(clicked(bool)), this, SLOT(checkBoxRawCorrectionState()) );
+    connect( ui->checkBoxGalosh, SIGNAL(clicked(bool)), this, SLOT(checkBoxRawCorrectionState()) );
 
     connect( ui->checkBoxExposure, SIGNAL(clicked(bool)), this, SLOT(checkBoxProcessingState()) );
     connect( ui->checkBoxContrast, SIGNAL(clicked(bool)), this, SLOT(checkBoxProcessingState()) );
@@ -68,7 +69,8 @@ void ReceiptCopyMaskDialog::checkBoxRawCorrectionState()
      && ui->checkBoxDualIso->isChecked()
      && ui->checkBoxPatternNoise->isChecked()
      && ui->checkBoxRawBlackLevel->isChecked()
-     && ui->checkBoxRawWhiteLevel->isChecked() )
+     && ui->checkBoxRawWhiteLevel->isChecked()
+     && ui->checkBoxGalosh->isChecked() )
     {
         ui->checkBoxRawCorrection->setTristate( false );
         ui->checkBoxRawCorrection->setCheckState( Qt::Checked );
@@ -82,7 +84,8 @@ void ReceiptCopyMaskDialog::checkBoxRawCorrectionState()
           && !ui->checkBoxDualIso->isChecked()
           && !ui->checkBoxPatternNoise->isChecked()
           && !ui->checkBoxRawBlackLevel->isChecked()
-          && !ui->checkBoxRawWhiteLevel->isChecked() )
+          && !ui->checkBoxRawWhiteLevel->isChecked()
+          && !ui->checkBoxGalosh->isChecked() )
     {
         ui->checkBoxRawCorrection->setTristate( false );
         ui->checkBoxRawCorrection->setCheckState( Qt::Unchecked );
@@ -178,6 +181,7 @@ void ReceiptCopyMaskDialog::on_checkBoxRawCorrection_clicked(bool checked)
     ui->checkBoxPatternNoise->setChecked( checked );
     ui->checkBoxRawBlackLevel->setChecked( checked );
     ui->checkBoxRawWhiteLevel->setChecked( checked );
+    ui->checkBoxGalosh->setChecked( checked );
 }
 
 void ReceiptCopyMaskDialog::on_checkBoxProcessing_clicked(bool checked)

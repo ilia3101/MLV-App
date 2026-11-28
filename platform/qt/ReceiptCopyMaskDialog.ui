@@ -239,6 +239,16 @@ color: rgb(255, 154, 50)
            </widget>
           </item>
           <item>
+           <widget class="QCheckBox" name="checkBoxGalosh">
+            <property name="toolTip">
+             <string>GALOSH strength controls and the clip noise model.</string>
+            </property>
+            <property name="text">
+             <string>GALOSH</string>
+            </property>
+           </widget>
+          </item>
+          <item>
            <spacer name="verticalSpacer">
             <property name="orientation">
              <enum>Qt::Vertical</enum>
