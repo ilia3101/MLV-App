@@ -2830,7 +2830,7 @@ QGroupBox::indicator:checked:disabled {
                    <item row="0" column="0">
                     <widget class="QLabel" name="label_GaloshChromaText">
                      <property name="enabled">
-                      <bool>false</bool>
+                      <bool>true</bool>
                      </property>
                      <property name="font">
                       <font>
@@ -2861,7 +2861,7 @@ QGroupBox::indicator:checked:disabled {
                    <item row="0" column="2">
                     <widget class="DoubleClickLabel" name="label_GaloshChroma">
                      <property name="enabled">
-                      <bool>false</bool>
+                      <bool>true</bool>
                      </property>
                      <property name="font">
                       <font>
@@ -2908,7 +2908,7 @@ QGroupBox::indicator:checked:disabled {
                    <item row="0" column="0">
                     <widget class="QLabel" name="label_GaloshChromaPreserveText">
                      <property name="enabled">
-                      <bool>false</bool>
+                      <bool>true</bool>
                      </property>
                      <property name="font">
                       <font>
@@ -2942,7 +2942,7 @@ QGroupBox::indicator:checked:disabled {
                    <item row="0" column="2">
                     <widget class="DoubleClickLabel" name="label_GaloshChromaPreserve">
                      <property name="enabled">
-                      <bool>false</bool>
+                      <bool>true</bool>
                      </property>
                      <property name="font">
                       <font>
@@ -2990,120 +2990,147 @@ QGroupBox::indicator:checked:disabled {
                  </item>
                  <item row="48" column="0">
                   <layout class="QGridLayout" name="gridLayout_GaloshNoiseModel">
-                   <property name="spacing">
-                    <number>0</number>
-                   </property>
-                   <item row="0" column="0" colspan="2">
-                    <widget class="QLabel" name="label_GaloshNoiseModelText">
-                     <property name="font">
-                      <font>
-                       <pointsize>10</pointsize>
-                       <weight>75</weight>
-                       <bold>true</bold>
-                      </font>
-                     </property>
-                     <property name="text">
-                      <string>GALOSH Noise Model</string>
-                     </property>
-                    </widget>
-                   </item>
-                   <item row="1" column="0" colspan="2">
-                    <widget class="QLabel" name="label_GaloshAlphaText">
-                     <property name="font">
-                      <font>
-                       <pointsize>10</pointsize>
-                      </font>
-                     </property>
-                     <property name="toolTip">
-                      <string>Shot-noise gain in Var(x) = alpha*x + sigma^2.</string>
-                     </property>
-                     <property name="text">
-                      <string>Alpha</string>
-                     </property>
-                    </widget>
-                   </item>
-                   <item row="2" column="0" colspan="2">
-                    <widget class="DoubleClickLabel" name="label_GaloshAlpha">
-                     <property name="font">
-                      <font>
-                       <pointsize>10</pointsize>
-                      </font>
-                     </property>
-                     <property name="toolTip">
-                      <string>Estimated shot-noise gain. Double-click to edit the value.</string>
-                     </property>
-                     <property name="text">
-                      <string>Not estimated</string>
-                     </property>
-                     <property name="alignment">
-                      <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
-                     </property>
-                    </widget>
-                   </item>
-                   <item row="3" column="0" colspan="2">
-                    <widget class="QLabel" name="label_GaloshSigmaText">
-                     <property name="font">
-                      <font>
-                       <pointsize>10</pointsize>
-                      </font>
-                     </property>
-                     <property name="toolTip">
-                      <string>Gaussian read-noise variance in Var(x) = alpha*x + sigma^2.</string>
-                     </property>
-                     <property name="text">
-                      <string>Sigma</string>
-                     </property>
-                    </widget>
-                   </item>
-                   <item row="4" column="0" colspan="2">
-                    <widget class="DoubleClickLabel" name="label_GaloshSigma">
-                     <property name="font">
-                      <font>
-                       <pointsize>10</pointsize>
-                      </font>
-                     </property>
-                     <property name="toolTip">
-                      <string>Estimated read-noise variance. Double-click to edit the value.</string>
-                     </property>
-                     <property name="text">
-                      <string>Not estimated</string>
-                     </property>
-                     <property name="alignment">
-                      <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
-                     </property>
-                    </widget>
-                   </item>
-                   <item row="5" column="0" colspan="2">
-                    <widget class="QPushButton" name="pushButtonGaloshNoiseFrame">
-                     <property name="font">
-                      <font>
-                       <pointsize>10</pointsize>
-                      </font>
-                     </property>
-                     <property name="toolTip">
-                      <string>Estimate noise with the current frame.</string>
-                     </property>
-                     <property name="text">
-                      <string>Estimate noise</string>
-                     </property>
-                    </widget>
-                   </item>
-                   <item row="6" column="0" colspan="2">
-                    <spacer name="verticalSpacer_GaloshNoiseModel">
-                     <property name="orientation">
-                      <enum>Qt::Vertical</enum>
-                     </property>
-                     <property name="sizeType">
-                      <enum>QSizePolicy::Minimum</enum>
-                     </property>
-                     <property name="sizeHint" stdset="0">
-                      <size>
-                       <width>1</width>
-                       <height>1</height>
-                      </size>
-                     </property>
-                    </spacer>
-                   </item>
+                    <item row="0" column="0" colspan="3">
+                     <widget class="QLabel" name="label_GaloshNoiseModelText">
+                      <property name="font">
+                       <font>
+                        <pointsize>10</pointsize>
+                       </font>
+                      </property>
+                      <property name="text">
+                       <string>GALOSH Noise Model</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item row="1" column="0">
+                     <widget class="QLabel" name="label_GaloshAlphaText">
+                      <property name="font">
+                       <font>
+                        <pointsize>10</pointsize>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>Shot-noise gain in Var(x) = alpha*x + sigma^2.</string>
+                      </property>
+                      <property name="text">
+                       <string>Alpha</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item row="1" column="1">
+                     <spacer name="horizontalSpacer_GaloshAlpha">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeType">
+                       <enum>QSizePolicy::Expanding</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>8</width>
+                        <height>8</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                    <item row="1" column="2">
+                     <widget class="DoubleClickLabel" name="label_GaloshAlpha">
+                      <property name="font">
+                       <font>
+                        <pointsize>10</pointsize>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>Estimated shot-noise gain. Double-click to edit the value.</string>
+                      </property>
+                      <property name="text">
+                       <string>Not estimated</string>
+                      </property>
+                      <property name="alignment">
+                       <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
+                      </property>
+                     </widget>
+                    </item>
+                    <item row="2" column="0">
+                     <widget class="QLabel" name="label_GaloshSigmaText">
+                      <property name="font">
+                       <font>
+                        <pointsize>10</pointsize>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>Gaussian read-noise variance in Var(x) = alpha*x + sigma^2.</string>
+                      </property>
+                      <property name="text">
+                       <string>Sigma</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item row="2" column="1">
+                     <spacer name="horizontalSpacer_GaloshSigma">
+                      <property name="orientation">
+                       <enum>Qt::Horizontal</enum>
+                      </property>
+                      <property name="sizeType">
+                       <enum>QSizePolicy::Expanding</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>8</width>
+                        <height>8</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
+                    <item row="2" column="2">
+                     <widget class="DoubleClickLabel" name="label_GaloshSigma">
+                      <property name="font">
+                       <font>
+                        <pointsize>10</pointsize>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>Estimated read-noise variance. Double-click to edit the value.</string>
+                      </property>
+                      <property name="text">
+                       <string>Not estimated</string>
+                      </property>
+                      <property name="alignment">
+                       <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
+                      </property>
+                     </widget>
+                    </item>
+                    <item row="3" column="0" colspan="3">
+                     <widget class="QPushButton" name="pushButtonGaloshNoiseFrame">
+                      <property name="font">
+                       <font>
+                        <pointsize>10</pointsize>
+                       </font>
+                      </property>
+                      <property name="toolTip">
+                       <string>Estimate noise with the current frame.</string>
+                      </property>
+                      <property name="text">
+                       <string>Estimate noise</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item row="4" column="0" colspan="3">
+                     <spacer name="verticalSpacer_GaloshNoiseModel">
+                      <property name="orientation">
+                       <enum>Qt::Vertical</enum>
+                      </property>
+                      <property name="sizeType">
+                       <enum>QSizePolicy::Minimum</enum>
+                      </property>
+                      <property name="sizeHint" stdset="0">
+                       <size>
+                        <width>1</width>
+                        <height>1</height>
+                       </size>
+                      </property>
+                     </spacer>
+                    </item>
                   </layout>
                  </item>
                 </layout>
