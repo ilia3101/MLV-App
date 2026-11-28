@@ -250,6 +250,9 @@ enum {
   /* [fullres-chroma] fixed R=11/R=22 ladder */
   K_FWD_WHT_FULL, K_F16_TO_F32_4P, K_LOESS_R11,
   K_LOESS_R22_1CH, K_LOESS_R22_GLOBAL, K_BLEND_2X3P, K_INV_FULL,
+  /* [vk-fuse] identity-blend bypass + widen elimination */
+  K_INV_FULL_ANCHOR,
+  K_F16_BOX2_FULL, K_F16_BOX2_3P_FULL, K_LOESS_R11_F16DEN, K_K16_F16DEN,
   K_COUNT
 };
 static Kern g_k[K_COUNT] = {
@@ -284,6 +287,12 @@ static Kern g_k[K_COUNT] = {
   [K_LOESS_R22_GLOBAL]={ "o32_loess_chroma_1ch_global_r22",3, 16 },
   [K_BLEND_2X3P]     = { "o32_chroma_blend_2x3p",          9, 12 },
   [K_INV_FULL]       = { "o32_inverse_wht_full",           9,  8 },
+  /* [vk-fuse] */
+  [K_INV_FULL_ANCHOR]= { "o32_inverse_wht_full_anchor",    9,  8 },
+  [K_F16_BOX2_FULL]  = { "o32_f16_box2_full",              2,  8 },
+  [K_F16_BOX2_3P_FULL]= { "o32_f16_box2_3p_full",          6,  8 },
+  [K_LOESS_R11_F16DEN]= { "o32_loess_chroma_3p_tiled_r11_f16den", 10, 20 },
+  [K_K16_F16DEN]     = { "o32_k16_jbu_3p_f16den",         10, 16 },
 };
 
 static VkShaderModule load_spv(const char *name)
@@ -741,6 +750,24 @@ static int galosh_vk_run(const float *input, float *output,
     full_need_half = full_need_A2 || full_need_A3;
   }
 
+  /* [vk-fuse] At an exact anchor the blend is an identity: the producer's
+   * den pipeline writes the f16 CdenF planes directly and the blend pass is
+   * skipped.  Fusion is default-on; GALOSH_VK_FUSE=0 restores the old path.
+   * Fast mode keeps the classic path (different upsample kernel). */
+  int full_direct = 0, full_anchor_id = -1, full_producer_den = 0;
+  int full_need_raw_f32 = 1, vk_fuse_ok = 1;
+  {
+    const char *f = getenv("GALOSH_VK_FUSE");
+    vk_fuse_ok = !(f && f[0] == '0');
+    if(upsample_fast || wht_block == 4) vk_fuse_ok = 0;
+    full_direct = ((full_t <= 0.0f || full_t >= 1.0f) && dump_dir == NULL && vk_fuse_ok);
+    full_anchor_id = (full_t <= 0.0f) ? full_lower : full_upper;
+    full_producer_den = full_direct && full_anchor_id >= 0;
+    { const char *w = getenv("GALOSH_VK_FUSE_WIDEN");
+      full_need_raw_f32 = !vk_fuse_ok || (w && w[0] == '0') ||
+                          (full_lower < 0 && full_t < 1.0f); }
+  }
+
   /* --- instance / device (created once per process) --- */
   if(!g_dev)
   {
@@ -967,13 +994,16 @@ static int galosh_vk_run(const float *input, float *output,
   }
   if(g_a1_fast)
   {
-    static char a1_spv[128];
+    static char a1_spv[128], a1_spv_den[128];
     const char *suf = (g_a1_fast_lds == 0) ? "f" : (g_a1_fast_lds == 2) ? "s"
                     : (g_a1_fast_lds == 3) ? "h" : "";
     char usuf[8]; strcpy(usuf, suf); if(g_a1_fast_u) strcat(usuf, "u");
     snprintf(a1_spv, sizeof(a1_spv),
              "o32_loess_chroma_3p_tiled_r11_fast%d%s", g_a1_fast_td, usuf);
     g_k[K_LOESS_R11].spv = a1_spv;
+    snprintf(a1_spv_den, sizeof(a1_spv_den),
+             "o32_loess_chroma_3p_tiled_r11_f16den_fast%d%s", g_a1_fast_td, usuf);
+    g_k[K_LOESS_R11_F16DEN].spv = a1_spv_den;
     if(g_verbose)
       fprintf(stderr, "[vk] A1-fast: R11 LOESS tile %d LDS %d -> %s\n",
               g_a1_fast_td, g_a1_fast_lds, a1_spv);
@@ -1117,6 +1147,32 @@ static int galosh_vk_run(const float *input, float *output,
   VkDescriptorSet s_inv_full    = SET(K_INV_FULL, &L_cs_den,
                                       &CdenF1, &CdenF2, &CdenF3, &raw,
                                       &lut_d, &lut_x, &lut_p, &params);
+  /* [vk-fuse] fused ladder sets */
+  VkDescriptorSet s_inv_a_raw = SET(K_INV_FULL_ANCHOR, &L_cs_den,
+                                    &C01, &C02, &C03, &raw,
+                                    &lut_d, &lut_x, &lut_p, &params);
+  VkDescriptorSet s_inv_a1 = SET(K_INV_FULL_ANCHOR, &L_cs_den,
+                                 &A1a, &A1b, &A1c, &raw,
+                                 &lut_d, &lut_x, &lut_p, &params);
+  VkDescriptorSet s_inv_a2 = SET(K_INV_FULL_ANCHOR, &L_cs_den,
+                                 &A2a, &A2b, &A2c, &raw,
+                                 &lut_d, &lut_x, &lut_p, &params);
+  VkDescriptorSet s_inv_a3 = SET(K_INV_FULL_ANCHOR, &L_cs_den,
+                                 &A3a, &A3b, &A3c, &raw,
+                                 &lut_d, &lut_x, &lut_p, &params);
+  VkDescriptorSet s_L1_f16    = SET(K_F16_BOX2_FULL, &L_cs_den, &L1f);
+  VkDescriptorSet s_C1lvl_f16 = SET(K_F16_BOX2_3P_FULL, &Cf1, &Cf2, &Cf3,
+                                    &C11, &C12, &C13);
+  VkDescriptorSet s_lo11_A1_f16 = SET(K_LOESS_R11_F16DEN, &L_cs_den,
+                                      &Cf1, &Cf2, &Cf3,
+                                      &A1a, &A1b, &A1c,
+                                      &CdenF1, &CdenF2, &CdenF3);
+  VkDescriptorSet s_k16_A2_f16 = SET(K_K16_F16DEN, &H1, &H2, &H3, &L_cs_den,
+                                     &A2a, &A2b, &A2c,
+                                     &CdenF1, &CdenF2, &CdenF3);
+  VkDescriptorSet s_k16_A3_f16 = SET(K_K16_F16DEN, &H1, &H2, &H3, &L_cs_den,
+                                     &A3a, &A3b, &A3c,
+                                     &CdenF1, &CdenF2, &CdenF3);
 
   PcW pc[8];
 #define PCI(k, v) pc[k].i = (v)
@@ -1235,6 +1291,8 @@ static int galosh_vk_run(const float *input, float *output,
     }
     const int kid_lo22 = (!getenv("GALOSH_R22_GLOBAL") && lds >= 28800)
                          ? K_LOESS_R22_1CH : K_LOESS_R22_GLOBAL;
+    /* Tile size of the R11 kernel (shared by A1 and A2 sites). */
+    const int r11_td = g_a1_fast ? g_a1_fast_td : 20;
 
     const int need_A1 = full_need_A1;
     const int need_A2 = full_need_A2;
@@ -1242,31 +1300,56 @@ static int galosh_vk_run(const float *input, float *output,
     const int need_half = full_need_half;
 
     cb = cb_begin();
-    PCI(0, (int)npix);
-    dispatch_k(cb, K_F16_TO_F32_4P, s_conv, pc, 1,
-               (uint32_t)AUP(npix, 64), 1, 1, "K_FULL f16_to_f32");
+    if(full_need_raw_f32)
+    {
+      PCI(0, (int)npix);
+      dispatch_k(cb, K_F16_TO_F32_4P, s_conv, pc, 1,
+                 (uint32_t)AUP(npix, 64), 1, 1, "K_FULL f16_to_f32");
+    }
     if(need_half)
     {
       PCI(0, W); PCI(1, H);
-      dispatch_k(cb, K_BOX2, s_L1, pc, 2,
-                 (uint32_t)AUP(hw, 16), (uint32_t)AUP(hh, 16), 1, "K_FULL L1");
-      dispatch_k(cb, K_BOX2_3P, s_C1lvl, pc, 2,
-                 (uint32_t)AUP(hw, 16), (uint32_t)AUP(hh, 16), 1, "K_FULL C1");
+      if(full_need_raw_f32)
+      {
+        dispatch_k(cb, K_BOX2, s_L1, pc, 2,
+                   (uint32_t)AUP(hw, 16), (uint32_t)AUP(hh, 16), 1, "K_FULL L1");
+        dispatch_k(cb, K_BOX2_3P, s_C1lvl, pc, 2,
+                   (uint32_t)AUP(hw, 16), (uint32_t)AUP(hh, 16), 1, "K_FULL C1");
+      }
+      else
+      {
+        dispatch_k(cb, K_F16_BOX2_FULL, s_L1_f16, pc, 2,
+                   (uint32_t)AUP(hw, 16), (uint32_t)AUP(hh, 16), 1, "K_FULL L1");
+        dispatch_k(cb, K_F16_BOX2_3P_FULL, s_C1lvl_f16, pc, 2,
+                   (uint32_t)AUP(hw, 16), (uint32_t)AUP(hh, 16), 1, "K_FULL C1");
+      }
     }
     if(need_A1)
     {
-      PCI(0, W); PCI(1, H); PCF(2, 1.0f); PCF(3, chroma_bw);
-      dispatch_k(cb, K_LOESS_R11, s_lo11_A1, pc, 4,
-                 (uint32_t)AUP(W, 20), (uint32_t)AUP(H, 20), 1, "K_FULL A1 R11");
+      const int den = full_producer_den && full_anchor_id == 0;
+      PCI(0, W); PCI(1, H); PCF(2, 1.0f); PCF(3, chroma_bw); PCI(4, den);
+      if(vk_fuse_ok)
+        dispatch_k(cb, K_LOESS_R11_F16DEN, s_lo11_A1_f16, pc, 5,
+                   (uint32_t)AUP(W, r11_td), (uint32_t)AUP(H, r11_td), 1,
+                   den ? "K_FULL A1 R11+den" : "K_FULL A1 R11");
+      else
+        dispatch_k(cb, K_LOESS_R11, s_lo11_A1, pc, 4,
+                   (uint32_t)AUP(W, r11_td), (uint32_t)AUP(H, r11_td), 1, "K_FULL A1 R11");
     }
     if(need_A2)
     {
       PCI(0, hw); PCI(1, hh); PCF(2, 1.0f); PCF(3, chroma_bw);
       dispatch_k(cb, K_LOESS_R11, s_lo11_A2, pc, 4,
-                 (uint32_t)AUP(hw, 20), (uint32_t)AUP(hh, 20), 1, "K_FULL A2 R11");
-      PCI(0, hw); PCI(1, hh); PCF(2, 1.5f);
-      dispatch_k(cb, kid_up, s_k16_A2, pc, 3,
-                 (uint32_t)AUP(W, 16), (uint32_t)AUP(H, 16), 1, "K_FULL A2 K16");
+                 (uint32_t)AUP(hw, r11_td), (uint32_t)AUP(hh, r11_td), 1, "K_FULL A2 R11");
+      const int den = full_producer_den && full_anchor_id == 1;
+      PCI(0, hw); PCI(1, hh); PCF(2, 1.5f); PCI(3, den);
+      if(vk_fuse_ok)
+        dispatch_k(cb, K_K16_F16DEN, s_k16_A2_f16, pc, 4,
+                   (uint32_t)AUP(W, 16), (uint32_t)AUP(H, 16), 1,
+                   den ? "K_FULL A2 K16+den" : "K_FULL A2 K16");
+      else
+        dispatch_k(cb, kid_up, s_k16_A2, pc, 3,
+                   (uint32_t)AUP(W, 16), (uint32_t)AUP(H, 16), 1, "K_FULL A2 K16");
     }
     if(need_A3)
     {
@@ -1277,9 +1360,15 @@ static int galosh_vk_run(const float *input, float *output,
                  (uint32_t)AUP(hw, 16), (uint32_t)AUP(hh, 16), 1, "K_FULL A3 C2");
       dispatch_k(cb, kid_lo22, s_lo22_3, pc, 4,
                  (uint32_t)AUP(hw, 16), (uint32_t)AUP(hh, 16), 1, "K_FULL A3 C3");
-      PCI(0, hw); PCI(1, hh); PCF(2, 1.5f);
-      dispatch_k(cb, kid_up, s_k16_A3, pc, 3,
-                 (uint32_t)AUP(W, 16), (uint32_t)AUP(H, 16), 1, "K_FULL A3 K16");
+      const int den = full_producer_den && full_anchor_id == 2;
+      PCI(0, hw); PCI(1, hh); PCF(2, 1.5f); PCI(3, den);
+      if(vk_fuse_ok)
+        dispatch_k(cb, K_K16_F16DEN, s_k16_A3_f16, pc, 4,
+                   (uint32_t)AUP(W, 16), (uint32_t)AUP(H, 16), 1,
+                   den ? "K_FULL A3 K16+den" : "K_FULL A3 K16");
+      else
+        dispatch_k(cb, kid_up, s_k16_A3, pc, 3,
+                   (uint32_t)AUP(W, 16), (uint32_t)AUP(H, 16), 1, "K_FULL A3 K16");
     }
 
     VkDescriptorSet s_blend;
@@ -1293,12 +1382,32 @@ static int galosh_vk_run(const float *input, float *output,
       s_blend = (full_lower < 0) ? s_blend_rawA1
               : (full_lower == 0) ? s_blend_A1A2 : s_blend_A2A3;
 
-    PCI(0, W); PCI(1, H); PCF(2, full_t);
-    dispatch_k(cb, K_BLEND_2X3P, s_blend, pc, 3,
-               (uint32_t)AUP(W, 16), (uint32_t)AUP(H, 16), 1, "K_FULL blend");
     PCI(0, W); PCI(1, H);
-    dispatch_k(cb, K_INV_FULL, s_inv_full, pc, 2,
-               (uint32_t)AUP(W, 16), (uint32_t)AUP(H, 16), 1, "K_FULL inverse");
+    if(full_producer_den)
+    {
+      dispatch_k(cb, K_INV_FULL, s_inv_full, pc, 2,
+                 (uint32_t)AUP(W, 16), (uint32_t)AUP(H, 16), 1, "K_FULL inverse");
+    }
+    else if(full_direct)
+    {
+      const VkDescriptorSet s_inv_direct =
+          (full_anchor_id < 0) ? s_inv_a_raw
+        : (full_anchor_id == 0) ? s_inv_a1
+        : (full_anchor_id == 1) ? s_inv_a2
+        : s_inv_a3;
+      dispatch_k(cb, K_INV_FULL_ANCHOR, s_inv_direct, pc, 2,
+                 (uint32_t)AUP(W, 16), (uint32_t)AUP(H, 16), 1,
+                 "K_FULL inverse_direct");
+    }
+    else
+    {
+      PCF(2, full_t);
+      dispatch_k(cb, K_BLEND_2X3P, s_blend, pc, 3,
+                 (uint32_t)AUP(W, 16), (uint32_t)AUP(H, 16), 1, "K_FULL blend");
+      PCI(0, W); PCI(1, H);
+      dispatch_k(cb, K_INV_FULL, s_inv_full, pc, 2,
+                 (uint32_t)AUP(W, 16), (uint32_t)AUP(H, 16), 1, "K_FULL inverse");
+    }
     cb_submit_wait(cb);
 
     if(dump_dir)

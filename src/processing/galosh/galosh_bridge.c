@@ -180,6 +180,9 @@ static void galosh_apply_platform_gates(void)
     galosh_set_default_env("GALOSH_VK_LUMA_CLASSIC_FAST", "1");
     galosh_set_default_env("GALOSH_VK_A1_FAST", "1");
     galosh_set_default_env("GALOSH_VK_P0A_FAST", "1");
+    /* Fusion is byte-identical but not a win on unified-memory iGPUs, so the
+     * app leaves it off by default; set GALOSH_VK_FUSE=1 to opt in. */
+    galosh_set_default_env("GALOSH_VK_FUSE", "0");
 #endif
 }
 

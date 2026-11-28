@@ -1,0 +1,166 @@
+#version 450
+/* o32_inverse_wht_full_anchor.comp — inverse 2x2 WHT that consumes the
+ * selected full-res chroma anchor DIRECTLY (f32), bypassing K_BLEND_2X3P
+ * when the slider sits exactly on an anchor (t==0 or t==1).
+ *
+ * At t==0/t==1 the blend's lerp is an identity; its only surviving effects
+ * are CFA remodulation and the explicit binary16 RNE store into CdenF.
+ * This kernel reproduces both once per pixel into an 18x18 shared tile
+ * (16x16 workgroup + 1-pixel halo), then runs the unchanged inverse math.
+ * No CdenF global write/read round trip and no 12x redundant RNE per pixel.
+ *
+ * Bindings 1..3 are the selected f32 anchor planes (raw C0 or A1/A2/A3);
+ * binding 0 stays the f16 L_cs_den contract plane.  Half-res mode and the
+ * luma pass are not touched. */
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : enable
+#include "galosh_f16_rne.glsl"
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#define GAT_LUT_SIZE 4096
+#define TILE_DIM 16
+#define TILE_W   (TILE_DIM + 2)
+#define TILE_PIX (TILE_W * TILE_W)
+
+layout(std430, binding = 0) restrict readonly  buffer Buf0 { float16_t L_cs_den[]; };
+layout(std430, binding = 1) restrict readonly  buffer Buf1 { float anchor1[]; };
+layout(std430, binding = 2) restrict readonly  buffer Buf2 { float anchor2[]; };
+layout(std430, binding = 3) restrict readonly  buffer Buf3 { float anchor3[]; };
+layout(std430, binding = 4) restrict writeonly buffer Buf4 { float output_[]; };
+layout(std430, binding = 5) restrict readonly  buffer Buf5 { float lut_d[]; };
+layout(std430, binding = 6) restrict readonly  buffer Buf6 { float lut_x[]; };
+layout(std430, binding = 7) restrict readonly  buffer Buf7 { float lut_params[]; };
+layout(std430, binding = 8) restrict readonly  buffer Buf8 { float params[]; };
+
+layout(push_constant) uniform PC {
+  int width;
+  int height;
+} pc;
+
+shared float s_C1[TILE_PIX], s_C2[TILE_PIX], s_C3[TILE_PIX];
+
+/* Exactly the blend's remodulation + RNE contract store, in registers. */
+float remod1(const float v, const int y) {
+  return galosh_f16_rne(((y & 1) != 0) ? -v : v);
+}
+float remod2(const float v, const int x) {
+  return galosh_f16_rne(((x & 1) != 0) ? -v : v);
+}
+float remod3(const float v, const int x, const int y) {
+  return galosh_f16_rne((((x + y) & 1) != 0) ? -v : v);
+}
+
+float gat_inv_lut(
+    const float D,
+    const float d_min,
+    const float d_max,
+    const float y_break,
+    const float t_break,
+    const float sigma_raw,
+    const float alpha,
+    const float sigma_sq)
+{
+  if(D <= d_min)
+    return y_break + sigma_raw * (D - t_break);
+  if(D >= d_max)
+    return 1.0f;
+
+  int lo = 0, hi = GAT_LUT_SIZE - 1;
+  while(lo + 1 < hi){
+    const int mid = (lo + hi) >> 1;
+    if(lut_d[mid] <= D) lo = mid; else hi = mid;
+  }
+  const float d0 = lut_d[lo], d1 = lut_d[lo + 1];
+  const float t = (D - d0) / max(d1 - d0, 1e-10f);
+  return lut_x[lo] + t * (lut_x[lo + 1] - lut_x[lo]);
+}
+
+void main()
+{
+  const int lx = int(gl_LocalInvocationID.x);
+  const int ly = int(gl_LocalInvocationID.y);
+  const int wx = int(gl_WorkGroupID.x);
+  const int wy = int(gl_WorkGroupID.y);
+
+  /* Cooperative (16+2)^2 tile load: one remod+RNE per tile pixel instead of
+   * four per output pixel in the naive in-register version. */
+  for(int ty = ly; ty < TILE_W; ty += TILE_DIM)
+  {
+    for(int tx = lx; tx < TILE_W; tx += TILE_DIM)
+    {
+      const int gx = wx * TILE_DIM + tx - 1;
+      const int gy = wy * TILE_DIM + ty - 1;
+      const int si = ty * TILE_W + tx;
+      if(gx >= 0 && gx < pc.width && gy >= 0 && gy < pc.height)
+      {
+        const int p = gy * pc.width + gx;
+        s_C1[si] = remod1(anchor1[p], gy);
+        s_C2[si] = remod2(anchor2[p], gx);
+        s_C3[si] = remod3(anchor3[p], gx, gy);
+      }
+      else
+      {
+        /* Halo at the image border is never read (inverse guards fy>0/fx>0). */
+        s_C1[si] = 0.0f; s_C2[si] = 0.0f; s_C3[si] = 0.0f;
+      }
+    }
+  }
+  memoryBarrierShared(); barrier();
+
+  const int fx = wx * TILE_DIM + lx;
+  const int fy = wy * TILE_DIM + ly;
+  if(fx >= pc.width || fy >= pc.height) return;
+
+  const int slot_r = fy & 1;
+  const int slot_c = fx & 1;
+  const int slot = slot_r | (slot_c << 1);
+
+  const int p = fy * pc.width + fx;
+  const int ti = (ly + 1) * TILE_W + (lx + 1);
+  const float L  = float(L_cs_den[p]);
+  const float C1 = s_C1[ti];
+  const float C2 = s_C2[ti];
+  const float C3 = s_C3[ti];
+
+  /* 4-block overlap-add inverse (identical to o32_inverse_wht_full.comp). */
+  float sum = 0.5f * (L + C1 + C2 + C3);
+  int cnt = 1;
+  if(fy > 0)
+  {
+    const int q = p - pc.width;
+    const int t = ti - TILE_W;
+    const float Lq = float(L_cs_den[q]);
+    sum += 0.5f * (Lq - s_C1[t] + s_C2[t] - s_C3[t]);
+    cnt++;
+  }
+  if(fx > 0)
+  {
+    const int q = p - 1;
+    const int t = ti - 1;
+    const float Lq = float(L_cs_den[q]);
+    sum += 0.5f * (Lq + s_C1[t] - s_C2[t] - s_C3[t]);
+    cnt++;
+  }
+  if(fy > 0 && fx > 0)
+  {
+    const int q = p - pc.width - 1;
+    const int t = ti - TILE_W - 1;
+    const float Lq = float(L_cs_den[q]);
+    sum += 0.5f * (Lq - s_C1[t] - s_C2[t] + s_C3[t]);
+    cnt++;
+  }
+  const float recon = sum / float(cnt);
+
+  const float dark_ref = params[6 + slot];
+  const float val = recon + dark_ref;
+
+  const float sg = params[4];
+  const float dm = lut_params[0], dx_ = lut_params[1];
+  const float yb = lut_params[2], tb_ = lut_params[3], sr = lut_params[4];
+  const float al = lut_params[5], sq = lut_params[6];
+
+  output_[p] = clamp(
+      gat_inv_lut(val * sg, dm, dx_, yb, tb_, sr, al, sq),
+      0.0f, 1.0f);
+}
