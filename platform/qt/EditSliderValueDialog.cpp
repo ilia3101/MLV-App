@@ -44,6 +44,24 @@ void EditSliderValueDialog::autoSetup(QSlider *slider, DoubleClickLabel *label, 
     setGeometry( pos.x(), pos.y(), 80, 20 );
 }
 
+//Setup for a plain value without a slider (e.g. GALOSH alpha / sigma)
+void EditSliderValueDialog::autoSetup(double minimum, double maximum, double precision, int decimals,
+                                      double value, DoubleClickLabel *label)
+{
+    m_factor = 1.0;
+    ui->doubleSpinBox->setMinimum( minimum );
+    ui->doubleSpinBox->setMaximum( maximum );
+    ui->doubleSpinBox->setDecimals( decimals );
+    ui->doubleSpinBox->setSingleStep( precision );
+    ui->doubleSpinBox->setValue( value );
+    ui->doubleSpinBox->selectAll();
+    QPoint pos;
+    pos.setX(0);
+    pos.setY(0);
+    pos = label->mapToGlobal( pos );
+    setGeometry( pos.x(), pos.y(), 110, 20 );
+}
+
 //Get the value of the spinbox multimlied with factor
 double EditSliderValueDialog::getValue( void )
 {

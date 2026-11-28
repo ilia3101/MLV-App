@@ -75,16 +75,6 @@
            </widget>
           </item>
           <item>
-           <widget class="QCheckBox" name="checkBoxGaloshNoiseModel">
-            <property name="toolTip">
-             <string>Copy the per-clip GALOSH alpha/sigma noise model. The noise frame stays with the clip.</string>
-            </property>
-            <property name="text">
-             <string>GALOSH Noise Model</string>
-            </property>
-           </widget>
-          </item>
-          <item>
            <widget class="QCheckBox" name="checkBoxGrain">
             <property name="text">
              <string>Grain</string>
@@ -245,6 +235,16 @@ color: rgb(255, 154, 50)
             </property>
             <property name="text">
              <string>RAW White Level</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QCheckBox" name="checkBoxGalosh">
+            <property name="toolTip">
+             <string>GALOSH strength controls and the clip noise model.</string>
+            </property>
+            <property name="text">
+             <string>GALOSH</string>
             </property>
            </widget>
           </item>
