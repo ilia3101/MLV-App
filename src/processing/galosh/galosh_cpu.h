@@ -4,7 +4,7 @@
  * where a single .c file is dropped into an IOP and can't share symbols).
  *
  * ##############################################################
- * # [LATEST] used by the full-resolution RAW and YUV pipelines
+ * # [LATEST] used by GALOSH_RAW_H / GALOSH_YUV_G canonical pipelines
  * ##############################################################
  *   Phase 0 (noise est)  : galosh_estimate_noise + estimate_gat_sigma_mosaic
  *                          (RAW), estimate_sigma_plane (YUV per-plane MAD)
@@ -19,9 +19,9 @@
  *   Phase 5 luma (RAW_H/YUV_G)   : galosh_pass12_multiorient_blocked
  *                          (= pass1_blocked + pass2_blocked, with
  *                           use_robust_shrink=1 = MAD-based σ_Y)
- *   Phase 5 chroma (RAW)         : fixed full-res 3-anchor ladder:
- *                          A1 full R=11, A2 half R=11->K16, A3 half R=22->K16;
- *                          LOESS uses the user-supplied BW (Chroma preserve)
+ *   Phase 5 chroma (RAW_H/YUV_G) : galosh_loess_chroma (Y-guided
+ *                          bilateral LOESS, R=GALOSH_LOESS_RADIUS,
+ *                          BW=GALOSH_LOESS_BW)
  *   Phase 7 (inverse WHT, RAW_H) : gat_h_inverse_overlap_add (4-block
  *                          per-pixel overlap-add inverse 2x2 WHT)
  *   YUV Y plane LOSH     : galosh_pass12_multiorient_blocked
@@ -29,6 +29,33 @@
  *   Kaiser windows       : init_galosh_kaiser, galosh_kaiser_1d/2d/half_2d
  *   WHT primitives       : wht2d_8x8 (sequency 8x8), wht1d_8 helpers
  *   Helper sort          : compare_floats_galosh, partial_select_sort
+ *
+ * ##############################################################
+ * # [PREVIOUS: GALOSH_RAW_G] kept for bench reproduction (--variant=g)
+ * ##############################################################
+ *   Phase 4(b) K14 box   : compute_L_fullres (lives in galosh_raw_cpu.c)
+ *                          half-res L+C → full-res L via 4-tap box
+ *   Phase 4(c) K15 P2    : galosh_pass2_multiorient w/ n_orient=1 (= plain
+ *                          galosh_pass2 on K14-reconstructed L_fullres)
+ *   Phase 4(d) K16 chrup : galosh_upsample_2x_ewajl3 + galosh_jinc
+ *                          (half-res C → full-res C via EWA Jinc-Lanczos-3)
+ *   These three (K14/K15/K16) are no longer reached when --variant=h.
+ *
+ * ##############################################################
+ * # [ARCHIVED] kept for bench reproduction; never called by default
+ * ##############################################################
+ *   galosh_pass1, galosh_pass2     : single-orient flat-buffer pass1/pass2
+ *                                    (called only by [ARCHIVED] legacy
+ *                                    stride=4 raw GALOSH path in
+ *                                    galosh_raw_cpu.c #ifdef GALOSH_LEGACY)
+ *   galosh_rotate_bilinear         : variant B (n_orient=4) helper.
+ *                                    Called only when n_orient>1; default
+ *                                    n_orient=1 skips it (identity rotation).
+ *   galosh_pass2_ex                : pass2 variant w/ Wiener-floor override
+ *                                    (was needed for chroma archived paths)
+ *   galosh_pass12_multiorient (NON-blocked) : superseded by *_blocked
+ *   WHT 4x4 primitives             : used only by archived k13_block=4
+ *                                    grain-scale-matched experiment
  *
  * Sections (search "Section:" to navigate):
  *   1. Runtime infrastructure (alloc shim, OMP macros, prof helpers,
@@ -39,10 +66,10 @@
  *   4. Kaiser windows (8x8 + 4x4 overlap-add weights).
  *   5. GALOSH passes (block-size-parameterized BayesShrink Pass1 +
  *      empirical Wiener Pass2 + multi-orientation wrapper).  Pass1
- *      supports MAD-based robust sigma_Y for noise-cluster killing.
- *   6. Full-resolution LOESS chroma ladder (luma-guided locally-weighted
- *      regression, R=11/22).
- *   7. EWA Jinc-Lanczos-3 / guided upsample helpers used by the A2/A3 K16.
+ *      supports MAD-based robust sigma_Y for noise-cluster killing
+ *      (= [LATEST] GALOSH_RAW_G / YUV_G core).
+ *   6. LOESS chroma denoise (luma-guided locally-weighted regression).
+ *   7. EWA Jinc-Lanczos-3 generic 2x upsample (used by Phase 4(d) K16).
  *
  * RAW-specific orchestration (Phase 0..4 main pipeline) lives in
  * galosh_raw_cpu.c.  YUV-specific orchestration (sRGB <-> linear,
@@ -100,12 +127,40 @@
 #include <math.h>
 #include <float.h>
 #include <stdint.h>
-#include <omp.h>
+#include <stdarg.h>
 #include <time.h>
-#if defined(__APPLE__) && defined(__aarch64__)
-/* Apple Silicon: the project's sse2neon shim provides the SSE intrinsics. */
-#include "sse2neon.h"
-#elif defined(__SSE__) || defined(__SSE2__) || defined(_M_X64) || defined(__x86_64__)
+#ifdef _OPENMP
+#include <omp.h>
+#else
+/* Portable serial fallback: Apple clang does not bundle libomp, so an app
+ * that does not pass -fopenmp still builds and runs (single-threaded). */
+static inline int omp_get_max_threads(void) { return 1; }
+static inline int omp_get_thread_num(void) { return 0; }
+static inline double omp_get_wtime(void)
+{ return (double)clock() / (double)CLOCKS_PER_SEC; }
+#endif
+/* [arm-neon] These legacy SSE includes are unused by the scalar pipeline; the
+ * x86-only AVX2 LOESS path below includes immintrin.h itself.  Guard them so
+ * aarch64 builds don't pull in x86 intrinsics headers.  x86 builds unchanged. */
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+
+/* MLV-App: the reference build prints per-call diagnostics to stderr; silence
+ * them unless GALOSH_DIAG is set, so the app's console stays clean. */
+static void galosh_diag(const char *fmt, ...)
+{
+  static int enabled = -1;
+  if(enabled < 0)
+  {
+    const char *e = getenv("GALOSH_DIAG");
+    enabled = (e && e[0] && e[0] != '0') ? 1 : 0;
+  }
+  if(!enabled) return;
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+}
+
 #include <xmmintrin.h>  /* SSE  */
 #include <emmintrin.h>  /* SSE2 */
 #include <pmmintrin.h>  /* SSE3: _mm_hadd_ps */
@@ -164,7 +219,11 @@ static inline void *dt_alloc_align(size_t alignment, size_t sz)
 
 #ifndef GALOSH_DT_ENV
 
+#ifdef _OPENMP
 #define DT_OMP_FOR() _Pragma("omp parallel for schedule(static)")
+#else
+#define DT_OMP_FOR()  /* serial fallback: pragma disappears, loop still runs */
+#endif
 
 typedef int gboolean;
 #define TRUE 1
@@ -182,18 +241,24 @@ typedef int gboolean;
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #endif
 
+/* posix_memalign is available on macOS, Linux and every POSIX host; it avoids
+ * depending on C11 aligned_alloc, which older macOS SDKs do not declare. */
+static inline float *dt_alloc_align_float(size_t n) {
+    size_t sz = sizeof(float) * ((n + 15) & ~15);
+#ifdef _WIN32
+    return (float *)_aligned_malloc(sz, 64);
+#else
+    void *p = NULL;
+    return posix_memalign(&p, 64, sz) == 0 ? (float *)p : NULL;
+#endif
+}
 static inline void *dt_alloc_align(size_t alignment, size_t sz) {
 #ifdef _WIN32
     return _aligned_malloc(sz, alignment);
 #else
     void *p = NULL;
-    if(posix_memalign(&p, alignment, sz) != 0) return NULL;
-    return p;
+    return posix_memalign(&p, alignment, sz) == 0 ? p : NULL;
 #endif
-}
-static inline float *dt_alloc_align_float(size_t n) {
-    size_t sz = sizeof(float) * ((n + 15) & ~15);
-    return (float *)dt_alloc_align(64, sz);
 }
 static inline void dt_free_align(void *p) {
     if(!p) return;
@@ -644,6 +709,63 @@ static void galosh_f16_round_buf(float *buf, const size_t n)
 #define GALOSH_F16_STAGE(buf, n) \
   do { if(g_galosh_f16_storage) galosh_f16_round_buf((buf), (n)); } while(0)
 
+static int galosh_p0_fast_enabled(void); /* GALOSH_P0_FAST gate, defined below */
+
+/* One block of the NE noise scan: mean + Laplacian-MAD variance.  Pure
+ * function of its block coordinates, so the scan can be parallelized (under
+ * GALOSH_P0_FAST) without changing any per-block value or its slot index. */
+static inline void galosh_ne_block_stats(const float *raw, const int width,
+                                         const int n_bx, const int n_by,
+                                         const int ch, const int by, const int bx,
+                                         float *bm_out, float *bv_out)
+{
+  enum { NE_BS = 8 }; /* matches NE_BLOCK_SZ below */
+  (void)n_bx; (void)n_by;
+  const int dy0 = ch >> 1, dx0 = ch & 1; /* offsets: {0,0},{0,1},{1,0},{1,1} */
+  const int y0 = by * NE_BS;
+  const int x0 = bx * NE_BS;
+
+  double sum = 0;
+  int np = 0;
+  for(int y = y0; y < y0 + NE_BS; y++)
+    for(int x = x0; x < x0 + NE_BS; x++)
+    {
+      sum += raw[(2*y+dy0) * width + (2*x+dx0)];
+      np++;
+    }
+  *bm_out = (float)(sum / np);
+
+  float laps[256];
+  int nl = 0;
+  for(int y = y0; y < y0 + NE_BS; y++)
+    for(int x = x0; x < x0 + NE_BS - 2; x++)
+    {
+      const float v0 = raw[(2*y+dy0) * width + (2*x+dx0)];
+      const float v1 = raw[(2*y+dy0) * width + (2*(x+1)+dx0)];
+      const float v2 = raw[(2*y+dy0) * width + (2*(x+2)+dx0)];
+      laps[nl++] = fabsf(v0 - 2.0f*v1 + v2);
+    }
+  for(int y = y0; y < y0 + NE_BS - 2; y++)
+    for(int x = x0; x < x0 + NE_BS; x++)
+    {
+      const float v0 = raw[(2*y+dy0) * width + (2*x+dx0)];
+      const float v1 = raw[(2*(y+1)+dy0) * width + (2*x+dx0)];
+      const float v2 = raw[(2*(y+2)+dy0) * width + (2*x+dx0)];
+      laps[nl++] = fabsf(v0 - 2.0f*v1 + v2);
+    }
+
+  if(nl > 10)
+  {
+    const float med = quick_select_median(laps, nl);
+    const float sigma_lap = med / 0.6745f;
+    *bv_out = (sigma_lap * sigma_lap) / 6.0f;
+  }
+  else
+  {
+    *bv_out = 1e10f;
+  }
+}
+
 static galosh_noise_params_t galosh_estimate_noise(const float *raw,
                                                 const int width, const int height)
 {
@@ -654,6 +776,8 @@ static galosh_noise_params_t galosh_estimate_noise(const float *raw,
       g_galosh_alpha_override,
       g_galosh_sigma_sq_override
     };
+    galosh_diag( "[rawdenoise] noise_est OVERRIDE: alpha=%.8f sigma_sq=%.10f\n",
+            override.alpha, override.sigma_sq);
     return override;
   }
 
@@ -693,64 +817,85 @@ static galosh_noise_params_t galosh_estimate_noise(const float *raw,
     return result;
   }
 
+  GALOSH_PROF_BEGIN(NE_blockscan);
   /* Steps 1-2: per-block mean and Laplacian noise variance (horizontal+vertical) */
-  int bi = 0;
-  for(int ch = 0; ch < 4; ch++)
+  if(galosh_p0_fast_enabled())
   {
-    const int dy0 = offsets[ch][0], dx0 = offsets[ch][1];
-    for(int by = 0; by < n_by; by++)
+    /* Blocks are independent and every block writes a distinct slot, so
+     * parallelizing keeps the per-block values and their order bit-exact. */
+    #pragma omp parallel for schedule(static) collapse(3)
+    for(int ch = 0; ch < 4; ch++)
+      for(int by = 0; by < n_by; by++)
+        for(int bx = 0; bx < n_bx; bx++)
+        {
+          const int bi = (ch * n_by + by) * n_bx + bx;
+          float bm, bv;
+          galosh_ne_block_stats(raw, width, n_bx, n_by, ch, by, bx, &bm, &bv);
+          blk_mean[bi] = bm;
+          blk_var[bi]  = bv;
+        }
+  }
+  else
+  {
+    int bi = 0;
+    for(int ch = 0; ch < 4; ch++)
     {
-      for(int bx = 0; bx < n_bx; bx++)
+      const int dy0 = offsets[ch][0], dx0 = offsets[ch][1];
+      for(int by = 0; by < n_by; by++)
       {
-        const int y0 = by * NE_BLOCK_SZ;
-        const int x0 = bx * NE_BLOCK_SZ;
-
-        double sum = 0;
-        int np = 0;
-        for(int y = y0; y < y0 + NE_BLOCK_SZ; y++)
-          for(int x = x0; x < x0 + NE_BLOCK_SZ; x++)
-          {
-            sum += raw[(2*y+dy0) * width + (2*x+dx0)];
-            np++;
-          }
-        const float bm = (float)(sum / np);
-
-        /* Collect horizontal+vertical Laplacians within the block */
-        float laps[256];
-        int nl = 0;
-        for(int y = y0; y < y0 + NE_BLOCK_SZ; y++)
-          for(int x = x0; x < x0 + NE_BLOCK_SZ - 2; x++)
-          {
-            const float v0 = raw[(2*y+dy0) * width + (2*x+dx0)];
-            const float v1 = raw[(2*y+dy0) * width + (2*(x+1)+dx0)];
-            const float v2 = raw[(2*y+dy0) * width + (2*(x+2)+dx0)];
-            laps[nl++] = fabsf(v0 - 2.0f*v1 + v2);
-          }
-        for(int y = y0; y < y0 + NE_BLOCK_SZ - 2; y++)
-          for(int x = x0; x < x0 + NE_BLOCK_SZ; x++)
-          {
-            const float v0 = raw[(2*y+dy0) * width + (2*x+dx0)];
-            const float v1 = raw[(2*(y+1)+dy0) * width + (2*x+dx0)];
-            const float v2 = raw[(2*(y+2)+dy0) * width + (2*x+dx0)];
-            laps[nl++] = fabsf(v0 - 2.0f*v1 + v2);
-          }
-
-        if(nl > 10)
+        for(int bx = 0; bx < n_bx; bx++)
         {
-          const float med = quick_select_median(laps, nl);
-          const float sigma_lap = med / 0.6745f;
-          blk_var[bi] = (sigma_lap * sigma_lap) / 6.0f;
+          const int y0 = by * NE_BLOCK_SZ;
+          const int x0 = bx * NE_BLOCK_SZ;
+
+          double sum = 0;
+          int np = 0;
+          for(int y = y0; y < y0 + NE_BLOCK_SZ; y++)
+            for(int x = x0; x < x0 + NE_BLOCK_SZ; x++)
+            {
+              sum += raw[(2*y+dy0) * width + (2*x+dx0)];
+              np++;
+            }
+          const float bm = (float)(sum / np);
+
+          /* Collect horizontal+vertical Laplacians within the block */
+          float laps[256];
+          int nl = 0;
+          for(int y = y0; y < y0 + NE_BLOCK_SZ; y++)
+            for(int x = x0; x < x0 + NE_BLOCK_SZ - 2; x++)
+            {
+              const float v0 = raw[(2*y+dy0) * width + (2*x+dx0)];
+              const float v1 = raw[(2*y+dy0) * width + (2*(x+1)+dx0)];
+              const float v2 = raw[(2*y+dy0) * width + (2*(x+2)+dx0)];
+              laps[nl++] = fabsf(v0 - 2.0f*v1 + v2);
+            }
+          for(int y = y0; y < y0 + NE_BLOCK_SZ - 2; y++)
+            for(int x = x0; x < x0 + NE_BLOCK_SZ; x++)
+            {
+              const float v0 = raw[(2*y+dy0) * width + (2*x+dx0)];
+              const float v1 = raw[(2*(y+1)+dy0) * width + (2*x+dx0)];
+              const float v2 = raw[(2*(y+2)+dy0) * width + (2*x+dx0)];
+              laps[nl++] = fabsf(v0 - 2.0f*v1 + v2);
+            }
+
+          if(nl > 10)
+          {
+            const float med = quick_select_median(laps, nl);
+            const float sigma_lap = med / 0.6745f;
+            blk_var[bi] = (sigma_lap * sigma_lap) / 6.0f;
+          }
+          else
+          {
+            blk_var[bi] = 1e10f;
+          }
+          blk_mean[bi] = bm;
+          bi++;
         }
-        else
-        {
-          blk_var[bi] = 1e10f;
-        }
-        blk_mean[bi] = bm;
-        bi++;
       }
     }
   }
-  const int n_total = bi;
+  const int n_total = total_blocks;
+  GALOSH_PROF_END(NE_blockscan);
 
   /* Step 3: bin by mean intensity, take lower envelope (5-20th percentile) */
   float global_min = FLT_MAX, global_max = 0.0f;
@@ -769,6 +914,7 @@ static galosh_noise_params_t galosh_estimate_noise(const float *raw,
     return result;
   }
 
+  GALOSH_PROF_BEGIN(NE_bins);
   float bin_mean_arr[NE_NBINS], bin_var_arr[NE_NBINS];
   int bin_valid[NE_NBINS], bin_cnt_arr[NE_NBINS];
 
@@ -869,17 +1015,20 @@ static galosh_noise_params_t galosh_estimate_noise(const float *raw,
     n_valid++;
   }
 
+  GALOSH_PROF_END(NE_bins);
   dt_free_align(blk_mean);
   dt_free_align(blk_var);
 
   if(n_valid < 4)
   {
+    galosh_diag( "[rawdenoise] noise_est: too few valid bins (%d)\n", n_valid);
     return result;
   }
 
   /* Step 4: robust WLS fit Var = alpha * mean + sigma_sq
    * Huber M-estimator: k = 1.345 * MAD(residuals) / 0.6745 */
   float alpha_est = 0.01f, sigma_sq_est = 0.0f;
+  GALOSH_PROF_BEGIN(NE_fit);
 
   for(int iter = 0; iter < 5; iter++)
   {
@@ -922,6 +1071,8 @@ static galosh_noise_params_t galosh_estimate_noise(const float *raw,
   }
 
   alpha_est = fmaxf(alpha_est, 1e-8f);
+  GALOSH_PROF_END(NE_fit);
+  GALOSH_PROF_BEGIN(NE_dark);
 
   /* ============================================================
    * Step 5: estimate sigma_sq directly from darkest pixels.
@@ -1046,6 +1197,10 @@ static galosh_noise_params_t galosh_estimate_noise(const float *raw,
 #undef O32_DARK_HIST_BINS
 #undef O32_DARK_LAP_MAX
   }
+
+  GALOSH_PROF_END(NE_dark);
+  galosh_diag( "[rawdenoise] noise_est: %d bins, alpha=%.6f sigma_sq=%.8f\n",
+          n_valid, alpha_est, sigma_sq_est);
 
   result.alpha = alpha_est;
   result.sigma_sq = sigma_sq_est;
@@ -1233,12 +1388,41 @@ static const double gh_weights[10] = {
   1.343645746781232e-03, 7.640432855232641e-06
 };
 
-static void gat_build_inverse_table(const float alpha, const float sigma_sq)
+/* `parallel_lut` is gated by the caller (full-res chroma mode only).  The
+ * per-table-entry work is independent, so the parallel path keeps the exact
+ * same double-precision operation order per entry and only parallelizes the
+ * outer i loop -- bit-identical to the serial table.
+ *
+ * GALOSH_P0_FAST=1 (opt-in, default OFF) replaces the per-k log/exp pair
+ * with a multiplicative Poisson recurrence.  Two observations make this safe:
+ *   (1) P(0)=exp(-lambda) underflows for lambda >~ 745, so the recurrence is
+ *       seeded at the *mode* k0=floor(lambda) with a single exp() computed
+ *       from -lambda + k0*log(lambda) - lgamma(k0+1), then walked down
+ *       (prob *= k/lambda) and up (prob *= lambda/k).  No underflow at the
+ *       seed even for lambda ~ 4e4 (boat), and the small-k probabilities
+ *       are generated by the same recurrence rather than lost.
+ *   (2) The 10-point Gauss-Hermite expectation eg[k] depends only on
+ *       (alpha, sigma_sq), not on the table entry i, so it is precomputed
+ *       once with the baseline operation order and reused for all 4096
+ *       entries.  This removes ~4096x redundant sqrt work.
+ * Per-entry probability values agree with the log-space baseline to ~1e-11
+ * relative; the ascending accumulation order is unchanged. */
+static int galosh_p0_fast_enabled(void)
 {
-  /* Cache guard: the table depends only on (alpha, sigma_sq).  The clip noise
-   * model is fixed per clip, so without this guard every denoised frame (and
-   * every thumbnail) pays a full rebuild.  For low-noise clips (alpha ~ 4e-5)
-   * one build is ~5e8 log/exp iterations (~6 s on one thread). */
+  static int cached = -1;
+  if(cached < 0)
+  {
+    const char *e = getenv("GALOSH_P0_FAST");
+    cached = (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
+  }
+  return cached;
+}
+
+static void gat_build_inverse_table(const float alpha, const float sigma_sq,
+                                    const int parallel_lut)
+{
+  /* MLV-App: the table depends only on (alpha, sigma_sq); the clip model is
+   * constant, so skip rebuilds instead of paying for one on every frame. */
   if(gat_inv_table.valid
      && gat_inv_table.alpha == alpha
      && gat_inv_table.sigma_raw == (float)sqrt(fmax((double)sigma_sq, 1e-20)))
@@ -1250,51 +1434,32 @@ static void gat_build_inverse_table(const float alpha, const float sigma_sq)
   const double y_break_d = -0.375 * a;
   const double t_break_d = 2.0 * sig / a;
 
-  DT_OMP_FOR()
-  for(int i = 0; i < GAT_INV_TABLE_SIZE; i++)
+  /* Loop-invariant subexpressions (bit-identical: same operations once). */
+  double z_nodes[10];
+  for(int g = 0; g < 10; g++)
+    z_nodes[g] = 1.4142135623730951 * sig * gh_nodes[g]; /* sqrt(2)*sig*node */
+
+  int fast = galosh_p0_fast_enabled();
+  double *eg_arr = NULL;      /* eg[k]: GH expectation for Poisson count k */
+  double **prob_scratch = NULL; /* one probability row per OpenMP thread */
+  int k_max_global = 0, nthreads = 1;
+
+  if(fast)
   {
-    const double x_val = (double)i / (double)(GAT_INV_TABLE_SIZE - 1); /* [0, 1] */
-    const double lambda = x_val / a;  /* Poisson rate */
-
-    /* Summation over Poisson distribution: E[T(Poisson(lambda)*alpha + N(0, sigma_sq))].
-     * Truncated to k in [lambda - 10*sqrt(lambda), lambda + 10*sqrt(lambda)]: terms
-     * outside carry weight < 1e-15 each (below float precision once accumulated),
-     * while the old loop started at k = 0 where exp(-lambda) underflows to exactly
-     * 0.0 for large lambda -- ~90% of the old iterations computed 0.0 * eg. */
-    double expected_gat = 0.0;
-    int k_lo, k_hi;
-    double log_prob;
-    double log_lam = 0.0;
-    if(lambda <= 0.0)
+    const double lambda_max = 1.0 / a; /* x_val == 1 at i == TABLE_SIZE-1 */
+    k_max_global = (int)(lambda_max + 8.0 * sqrt(fmax(lambda_max, 1.0))) + 20;
+    if(k_max_global > 0 && k_max_global < 100000000)
+      eg_arr = (double *)dt_alloc_align(64, ((size_t)k_max_global + 1) * sizeof(double));
+    if(!eg_arr) fast = 0; /* fall back to the exact baseline on alloc failure */
+  }
+  if(fast)
+  {
+    for(int k = 0; k <= k_max_global; k++)
     {
-      /* Poisson(0): P(0) = 1, all higher terms are exactly zero. */
-      k_lo = 0;
-      k_hi = 0;
-      log_prob = 0.0;
-    }
-    else
-    {
-      const double lam_sqrt = sqrt(lambda);
-      log_lam = log(lambda);
-      k_lo = (int)fmax(0.0, lambda - 10.0 * lam_sqrt);
-      k_hi = (int)(lambda + 10.0 * lam_sqrt) + 20;
-      /* Seed log P(k_lo; lambda) directly instead of iterating up from k = 0:
-       * log P(k) = -lambda + k*log(lambda) - lgamma(k+1).  Dropped terms carry
-       * total weight ~1e-13, so the table matches the untruncated sum to ~1 ulp;
-       * denoised-output impact is ~1e-7, far below the 1e-4 DNG tolerance. */
-      log_prob = -lambda + (double)k_lo * log_lam - lgamma((double)k_lo + 1.0);
-    }
-
-    for(int k = k_lo; k <= k_hi; k++)
-    {
-      if(k > k_lo) log_prob += log_lam - log((double)k);
-      const double prob = exp(log_prob);
-      if(prob < 1e-15 && k > (int)lambda + 1) break;
-
       double eg = 0.0;
       for(int g = 0; g < 10; g++)
       {
-        const double z = 1.4142135623730951 * sig * gh_nodes[g]; /* sqrt(2)*sig*node */
+        const double z = z_nodes[g];
         const double noisy_y = (double)k * a + z;
         double T;
         if(noisy_y >= y_break_d)
@@ -1309,7 +1474,95 @@ static void gat_build_inverse_table(const float alpha, const float sigma_sq)
         eg += gh_weights[g] * T;
       }
       eg *= 0.5641895835477563;  /* 1/sqrt(pi) */
-      expected_gat += prob * eg;
+      eg_arr[k] = eg;
+    }
+    nthreads = parallel_lut ? omp_get_max_threads() : 1;
+    if(nthreads < 1) nthreads = 1;
+    prob_scratch = (double **)dt_alloc_align(64, (size_t)nthreads * sizeof(double *));
+    if(!prob_scratch) { dt_free_align(eg_arr); fast = 0; }
+    else
+    {
+      for(int t = 0; t < nthreads; t++)
+      {
+        prob_scratch[t] = (double *)dt_alloc_align(64, ((size_t)k_max_global + 1) * sizeof(double));
+        if(!prob_scratch[t])
+        {
+          for(int j = 0; j < t; j++) dt_free_align(prob_scratch[j]);
+          dt_free_align(prob_scratch);
+          dt_free_align(eg_arr);
+          fast = 0;
+          break;
+        }
+      }
+    }
+  }
+
+  /* Work per entry grows roughly linearly with i (Poisson rate = x/alpha),
+   * so dynamic chunks balance the tail entries across threads.  Entries are
+   * independent, so this does not affect the table values. */
+  #pragma omp parallel for schedule(dynamic, 16) if(parallel_lut)
+  for(int i = 0; i < GAT_INV_TABLE_SIZE; i++)
+  {
+    const double x_val = (double)i / (double)(GAT_INV_TABLE_SIZE - 1); /* [0, 1] */
+    const double lambda = x_val / a;  /* Poisson rate */
+
+    /* Summation over Poisson distribution: E[T(Poisson(lambda)*alpha + N(0, sigma_sq))] */
+    double expected_gat = 0.0;
+
+    if(fast)
+    {
+      const int tid = parallel_lut ? omp_get_thread_num() : 0;
+      double *prob = prob_scratch[tid];
+      const int k_max = (int)(lambda + 8.0 * sqrt(fmax(lambda, 1.0))) + 20;
+      const int k_mode = (int)lambda; /* Poisson mode, always <= k_max */
+      const double log_prob_mode = (k_mode > 0)
+        ? (-lambda + (double)k_mode * log(lambda) - lgamma((double)k_mode + 1.0))
+        : -lambda;
+      prob[k_mode] = exp(log_prob_mode);
+      for(int k = k_mode; k > 0; k--)
+        prob[k - 1] = prob[k] * ((double)k / lambda);
+      for(int k = k_mode + 1; k <= k_max; k++)
+        prob[k] = prob[k - 1] * (lambda / (double)k);
+
+      for(int k = 0; k <= k_max; k++)
+      {
+        const double p = prob[k];
+        if(p < 1e-15 && k > (int)lambda + 1) break;
+        expected_gat += p * eg_arr[k];
+      }
+    }
+    else
+    {
+      const double log_lambda = log(lambda);
+      const int k_max = (int)(lambda + 8.0 * sqrt(fmax(lambda, 1.0))) + 20;
+      double log_prob = -lambda;  /* log P(0; lambda) */
+
+      for(int k = 0; k <= k_max; k++)
+      {
+        if(k > 0) log_prob += log_lambda - log((double)k);
+        const double prob = exp(log_prob);
+        if(prob < 1e-15 && k > (int)lambda + 1) break;
+
+        double eg = 0.0;
+        for(int g = 0; g < 10; g++)
+        {
+          const double z = z_nodes[g];
+          const double noisy_y = (double)k * a + z;
+          double T;
+          if(noisy_y >= y_break_d)
+          {
+            const double arg = a * noisy_y + 0.375 * a * a + sq;
+            T = (2.0 / a) * sqrt(fmax(arg, 0.0));
+          }
+          else
+          {
+            T = t_break_d + (noisy_y - y_break_d) / sig;
+          }
+          eg += gh_weights[g] * T;
+        }
+        eg *= 0.5641895835477563;  /* 1/sqrt(pi) */
+        expected_gat += prob * eg;
+      }
     }
 
     gat_inv_table.x[i] = (float)x_val;
@@ -1323,6 +1576,10 @@ static void gat_build_inverse_table(const float alpha, const float sigma_sq)
   gat_inv_table.y_break = (float)y_break_d;
   gat_inv_table.t_break = (float)t_break_d;
   gat_inv_table.valid = 1;
+  galosh_diag( "[rawdenoise] piecewise GAT inv table: D range [%.4f, %.4f] "
+                  "alpha=%.6f sigma_sq=%.8f y_break=%.6f t_break=%.4f\n",
+          gat_inv_table.d_min, gat_inv_table.d_max, alpha, sigma_sq,
+          gat_inv_table.y_break, gat_inv_table.t_break);
 }
 
 static inline float gat_inverse_exact(const float D)
@@ -1580,14 +1837,12 @@ static void galosh_pass2(const float *restrict noisy,
                          const int stride);
 /* libm has double j1(double); UCRT64 mingw lacks the float variant j1f.
  * The jinc kernel evaluates at small x values where double precision is
- * well within float range, so casting is harmless.
- *
- * MinGW hides the POSIX j1 prototype in strict C99 mode (the Qt build uses
- * -std=c99).  The CRT symbol is _j1; use it directly on MinGW. */
+ * well within float range, so casting is harmless.  MinGW's math.h already
+ * declares j1 (dllimport) — re-declaring it there only produced a warning,
+ * so the fallback prototype is for strict-ISO toolchains that hide POSIX j1. */
 #if defined(__MINGW32__) || defined(__MINGW64__)
-#if defined(__STRICT_ANSI__)
+/* MinGW with -std=c99 hides the POSIX j1() prototype; the CRT symbol is _j1. */
 extern double __cdecl _j1(double x);
-#endif
 static inline double galosh_bessel_j1(double x) { return _j1(x); }
 #else
 extern double j1(double x);
@@ -1686,7 +1941,8 @@ static void galosh_pass1_blocked(const float *restrict input,
                                  const float sigma_strength,
                                  const int block_size,
                                  const int stride,
-                                 const int use_robust_shrink);
+                                 const int use_robust_shrink,
+                                 const int tiled_losh);
 static void galosh_pass2_blocked(const float *restrict noisy,
                                   const float *restrict pilot,
                                   float *restrict output,
@@ -1694,7 +1950,8 @@ static void galosh_pass2_blocked(const float *restrict noisy,
                                   const float sigma_strength,
                                   const float wiener_floor,
                                   const int block_size,
-                                  const int stride);
+                                  const int stride,
+                                  const int tiled_losh);
 
 /* [LATEST: GALOSH_RAW_H/YUV_G] galosh_pass12_multiorient_blocked —
  * Phase 4(a) K13 luma denoise wrapper.  Calls pass1_blocked +
@@ -1726,9 +1983,10 @@ static void galosh_pass12_multiorient_blocked(const float *restrict noisy,
         if(!pilot) { memcpy(output, noisy, sizeof(float) * npix); return; }
         galosh_pass1_blocked(noisy, pilot, width, height,
                               sigma_strength, block_size, stride,
-                              use_robust_shrink);
+                              use_robust_shrink, /*tiled_losh=*/0);
         galosh_pass2_blocked(noisy, pilot, output, width, height,
-                              sigma_strength, wiener_floor, block_size, stride);
+                              sigma_strength, wiener_floor, block_size, stride,
+                              /*tiled_losh=*/0);
         dt_free_align(pilot);
         return;
     }
@@ -1768,9 +2026,10 @@ static void galosh_pass12_multiorient_blocked(const float *restrict noisy,
 
         galosh_pass1_blocked(src, pilot, width, height,
                               sigma_strength, block_size, stride,
-                              use_robust_shrink);
+                              use_robust_shrink, /*tiled_losh=*/0);
         galosh_pass2_blocked(src, pilot, denoised_rot, width, height,
-                              sigma_strength, wiener_floor, block_size, stride);
+                              sigma_strength, wiener_floor, block_size, stride,
+                              /*tiled_losh=*/0);
 
         if(ang == 0.0f)
         {
@@ -2067,13 +2326,102 @@ static inline float galosh_jinc(float x)
  * selection-sort robust estimator (Donoho-Johnstone 1995).  Otherwise
  * L2 sum_sq estimator (= [ARCHIVED] pre-G default) is used.
  * ================================================================ */
+/* One pass1 block, shared by the legacy per-thread-scratch loop and the
+ * full-res tile-local loop.  `row_base` is 0 for the legacy path and the
+ * first pixel row owned by a tile in the tiled path; the arithmetic is
+ * otherwise bit-identical. */
+static inline void galosh_pass1_block_body(
+    const float *restrict input, float *restrict my_numer,
+    float *restrict my_denom, const int width,
+    const int ref_r, const int ref_c, const int B, const int N,
+    const int stride, void (*wht_fn)(float *, int),
+    const float *restrict kaiser, const float sigma_sq,
+    const float lambda_max, const int use_robust_shrink,
+    const float *restrict sigma_smooth, const int n_blk_x,
+    const float sigma_x_sq_global, const int row_base)
+{
+    float block[GALOSH_BLOCK_PIXELS];
+    for(int dy = 0; dy < B; dy++)
+        memcpy(block + dy * B,
+               input + (ref_r + dy) * width + ref_c,
+               B * sizeof(float));
+
+    wht_fn(block, 0);
+
+    float sigma_y_sq;
+    if(sigma_smooth)
+    {
+        const int by = ref_r / stride;
+        const int bx = ref_c / stride;
+        sigma_y_sq = sigma_smooth[(size_t)by * n_blk_x + bx];
+    }
+    else if(use_robust_shrink)
+    {
+        float abs_coefs[GALOSH_BLOCK_PIXELS];  /* max 64, holds N-1 ACs */
+        for(int i = 1; i < N; i++)
+            abs_coefs[i - 1] = fabsf(block[i]);
+        const float mad = quick_select_median(abs_coefs, N - 1);
+        const float scale = mad / 0.6745f;
+        sigma_y_sq = (scale * scale) / (float)N;
+    }
+    else
+    {
+        float sum_sq = 0.0f;
+        for(int i = 1; i < N; i++)
+            sum_sq += block[i] * block[i];
+        sigma_y_sq = sum_sq / ((float)(N - 1) * (float)N);
+    }
+
+    const float sigma_x_sq_local = fmaxf(sigma_y_sq - sigma_sq, 0.0f);
+    const float sigma_x_sq = (g_galosh_pass1_mode == 1)
+      ? fmaxf(sigma_x_sq_local, sigma_x_sq_global)
+      : sigma_x_sq_local;
+
+    float lambda;
+    if(sigma_x_sq < 1e-10f)
+    {
+        lambda = 1e30f;
+    }
+    else
+    {
+        lambda = (sigma_sq / sqrtf(sigma_x_sq)) * sqrtf((float)N);
+        if(g_galosh_pass1_mode != 1)
+        {
+            const float lambda_max_unorm = lambda_max * sqrtf((float)N);
+            if(lambda > lambda_max_unorm) lambda = lambda_max_unorm;
+        }
+    }
+
+    int n_nonzero = 1; /* DC always kept */
+    for(int i = 1; i < N; i++)
+    {
+        if(fabsf(block[i]) < lambda)
+            block[i] = 0.0f;
+        else
+            n_nonzero++;
+    }
+
+    wht_fn(block, 1);
+
+    const float weight = 1.0f / (float)n_nonzero;
+    for(int dy = 0; dy < B; dy++)
+        for(int dx = 0; dx < B; dx++)
+        {
+            const int pos = (ref_r + dy - row_base) * width + (ref_c + dx);
+            const float kw = kaiser[dy * B + dx];
+            my_numer[pos] += weight * kw * block[dy * B + dx];
+            my_denom[pos] += weight * kw;
+        }
+}
+
 static void galosh_pass1_blocked(const float *restrict input,
                                  float *restrict output,
                                  const int width, const int height,
                                  const float sigma_strength,
                                  const int block_size,
                                  const int stride,
-                                 const int use_robust_shrink)
+                                 const int use_robust_shrink,
+                                 const int tiled_losh)
 {
     const int B = block_size;
     const int N = B * B;
@@ -2090,40 +2438,97 @@ static void galosh_pass1_blocked(const float *restrict input,
     else if(B == 4) { wht_fn = wht2d_4x4;   kaiser = galosh_kaiser_half_2d; }
     else            { memcpy(output, input, sizeof(float) * npix); return; }
 
-    /* Per-thread accumulation buffers (allocated up front so the post-loop
-     * merge can be a parallel-for reduction instead of a serializing
-     * `#pragma omp critical` loop -- the merge had been ~64 M sequential
-     * float adds per pass on a 16 MP image with 4 threads, now runs at
-     * thread parallelism over npix). */
+    /* Accumulation buffers.  Legacy: one full-image numer+denom pair per
+     * thread (parallel-for merge).  Full-res `tiled_losh`: one row-slice
+     * pair per thread, with a B-row halo and a 2-way deterministic merge. */
+    GALOSH_PROF_BEGIN(P5a_alloc);
     const int n_threads_max = omp_get_max_threads();
-    float **t_numer = (float **)malloc(n_threads_max * sizeof(float *));
-    float **t_denom = (float **)malloc(n_threads_max * sizeof(float *));
-    if(!t_numer || !t_denom)
-    {
-        free(t_numer); free(t_denom);
-        memcpy(output, input, sizeof(float) * npix);
-        return;
-    }
+    /* Full-res-only path: each thread owns a contiguous slice of block
+     * rows and accumulates into a tile-local buffer (plus the B-row halo
+     * it writes into the next tile).  This replaces T full-size scratch
+     * buffers (T*N floats each for numer+denom) with ~N floats total. */
+    const int use_tiles = tiled_losh && n_threads_max > 1;
+    float **t_numer = NULL, **t_denom = NULL;
     int t_alloc_ok = 1;
-    for(int t = 0; t < n_threads_max; t++)
+    int *tile_i0 = NULL, *tile_i1 = NULL, *tile_start = NULL, *tile_end = NULL;
+    size_t *tile_off = NULL;
+    float *tile_numer = NULL, *tile_denom = NULL;
+    if(use_tiles)
     {
-        t_numer[t] = (float *)dt_alloc_align(64, sizeof(float) * npix);
-        t_denom[t] = (float *)dt_alloc_align(64, sizeof(float) * npix);
-        if(!t_numer[t] || !t_denom[t]) { t_alloc_ok = 0; }
-        else { memset(t_numer[t], 0, sizeof(float) * npix);
-               memset(t_denom[t], 0, sizeof(float) * npix); }
+        const int n_ref = rmax / stride + 1;
+        const int nt = n_threads_max;
+        tile_i0 = (int *)malloc((size_t)nt * sizeof(int));
+        tile_i1 = (int *)malloc((size_t)nt * sizeof(int));
+        tile_start = (int *)malloc((size_t)nt * sizeof(int));
+        tile_end = (int *)malloc((size_t)nt * sizeof(int));
+        tile_off = (size_t *)malloc((size_t)nt * sizeof(size_t));
+        size_t cum = 0;
+        if(tile_i0 && tile_i1 && tile_start && tile_end && tile_off)
+        {
+            for(int t = 0; t < nt; t++)
+            {
+                const int i0 = (int)((long long)t * n_ref / nt);
+                const int i1 = (int)((long long)(t + 1) * n_ref / nt);
+                tile_i0[t] = i0;
+                tile_i1[t] = i1;
+                tile_start[t] = i0 * stride;
+                tile_end[t] = (i1 > i0) ? height < (i1 - 1) * stride + B
+                                         ? height : (i1 - 1) * stride + B
+                                       : tile_start[t];
+                tile_off[t] = cum;
+                if(tile_end[t] > tile_start[t])
+                    cum += (size_t)(tile_end[t] - tile_start[t]) * (size_t)width;
+            }
+            tile_numer = dt_alloc_align_float(cum);
+            tile_denom = dt_alloc_align_float(cum);
+            if(tile_numer && tile_denom)
+            {
+                memset(tile_numer, 0, cum * sizeof(float));
+                memset(tile_denom, 0, cum * sizeof(float));
+            }
+            else t_alloc_ok = 0;
+        }
+        else t_alloc_ok = 0;
+    }
+    else
+    {
+        t_numer = (float **)malloc(n_threads_max * sizeof(float *));
+        t_denom = (float **)malloc(n_threads_max * sizeof(float *));
+        if(!t_numer || !t_denom)
+        {
+            free(t_numer); free(t_denom);
+            memcpy(output, input, sizeof(float) * npix);
+            return;
+        }
+        for(int t = 0; t < n_threads_max; t++)
+        {
+            t_numer[t] = (float *)dt_alloc_align(64, sizeof(float) * npix);
+            t_denom[t] = (float *)dt_alloc_align(64, sizeof(float) * npix);
+            if(!t_numer[t] || !t_denom[t]) { t_alloc_ok = 0; }
+            else { memset(t_numer[t], 0, sizeof(float) * npix);
+                   memset(t_denom[t], 0, sizeof(float) * npix); }
+        }
     }
     if(!t_alloc_ok)
     {
-        for(int t = 0; t < n_threads_max; t++) {
-            if(t_numer[t]) dt_free_align(t_numer[t]);
-            if(t_denom[t]) dt_free_align(t_denom[t]);
+        if(use_tiles)
+        {
+            dt_free_align(tile_numer); dt_free_align(tile_denom);
+            free(tile_i0); free(tile_i1); free(tile_start); free(tile_end); free(tile_off);
         }
-        free(t_numer); free(t_denom);
+        else
+        {
+            for(int t = 0; t < n_threads_max; t++) {
+                if(t_numer[t]) dt_free_align(t_numer[t]);
+                if(t_denom[t]) dt_free_align(t_denom[t]);
+            }
+            free(t_numer); free(t_denom);
+        }
         memcpy(output, input, sizeof(float) * npix);
         return;
     }
-
+    GALOSH_PROF_END(P5a_alloc);
+    GALOSH_PROF_BEGIN(P5a_loop);
     const float sigma_sq = sigma_strength * sigma_strength;
     /* VisuShrink fallback for flat blocks: lambda_max = sigma * sqrt(2 ln N) */
     const float lambda_max = sigma_strength * sqrtf(2.0f * logf((float)N));
@@ -2206,7 +2611,7 @@ static void galosh_pass1_blocked(const float *restrict input,
         const float mean_sigma_y_sq = (float)(sum_sigma_y_sq / (double)n_blk_global);
         sigma_x_sq_global = fmaxf(mean_sigma_y_sq - sigma_sq, 1e-8f);
       }
-      fprintf(stderr, "[pass1] A1 prepass: n_blk=%ld, mean_sigma_y_sq=%.6e, "
+      galosh_diag( "[pass1] A1 prepass: n_blk=%ld, mean_sigma_y_sq=%.6e, "
               "sigma_x_sq_global=%.6e (sigma_sq=%.6e)\n",
               n_blk_global,
               (n_blk_global > 0) ? (float)(sum_sigma_y_sq / (double)n_blk_global) : 0.0f,
@@ -2310,167 +2715,100 @@ static void galosh_pass1_blocked(const float *restrict input,
     #pragma omp parallel
     {
         const int tid = omp_get_thread_num();
-        float *my_numer = t_numer[tid];
-        float *my_denom = t_denom[tid];
-
-        #pragma omp for schedule(dynamic, 4)
-        for(int ref_r = 0; ref_r <= rmax; ref_r += stride)
+        if(use_tiles)
         {
-            for(int ref_c = 0; ref_c <= cmax; ref_c += stride)
+            float *my_numer = tile_numer + tile_off[tid];
+            float *my_denom = tile_denom + tile_off[tid];
+            const int row_base = tile_start[tid];
+            for(int ri = tile_i0[tid]; ri < tile_i1[tid]; ri++)
             {
-                /* Extract B×B block (max stack alloc 64 floats covers both B=4 and B=8) */
-                float block[GALOSH_BLOCK_PIXELS];
-                for(int dy = 0; dy < B; dy++)
-                    memcpy(block + dy * B,
-                           input + (ref_r + dy) * width + ref_c,
-                           B * sizeof(float));
-
-                /* Forward 2D WHT (unnormalized: coefficients scaled by N) */
-                wht_fn(block, 0);
-
-                /* sigma_Y^2 from AC coefficients (exclude DC = block[0]).
-                 * Two estimators:
-                 *
-                 * mean (use_robust_shrink == 0, legacy):
-                 *   sigma_Y^2 = sum_sq / ((N-1) * N)
-                 *   Maximum-likelihood under iid Gaussian, but L2 sensitive
-                 *   to outliers — when noise happens to cluster spatially
-                 *   the WHT compacts it into a few large coefficients, sum_sq
-                 *   is inflated, lambda becomes too small, and the cluster
-                 *   survives shrinkage as a "false signal" blob.
-                 *
-                 * MAD (use_robust_shrink == 1, robust):
-                 *   sigma_Y = (median |coef|) / 0.6745 in *unnormalized* WHT
-                 *   scale, since median(|N(0, N·σ²)|) = 0.6745·sqrt(N)·σ.
-                 *   Then sigma_Y^2_per_pixel = (mad / 0.6745)^2 / N.
-                 *   Robust to up to ~25% outlier coefficients (median is in
-                 *   the bulk of the distribution).  When a few coefficients
-                 *   are spuriously large from a noise cluster, the median
-                 *   stays at the typical noise magnitude, sigma_Y stays ≈ 1,
-                 *   sigma_X estimates 0, lambda → ∞, and the cluster is
-                 *   killed.  This is Donoho-Johnstone (1995) robust noise
-                 *   estimation transplanted from wavelet shrinkage to
-                 *   GALOSH's local WHT-LOSH.
-                 *
-                 * MAD は GALOSH の GPU/streaming 互換性を保ったまま、孤立
-                 * noise cluster を構造的に消す唯一の局所手法 (NL に踏み込まず
-                 * BM3D-style cluster suppression に近づける)。 */
-                float sigma_y_sq;
-                if(sigma_smooth)
-                {
-                    /* [DEPRECATED: GALOSH_YUV_P] read pre-computed and
-                     * spatially-smoothed sigma_y_sq from the block grid.
-                     * Eliminates the per-block lambda discontinuity that
-                     * otherwise leaves block-grid trace at curved edges. */
-                    const int by = ref_r / stride;
-                    const int bx = ref_c / stride;
-                    sigma_y_sq = sigma_smooth[(size_t)by * n_blk_x + bx];
-                }
-                else if(use_robust_shrink)
-                {
-                    float abs_coefs[GALOSH_BLOCK_PIXELS];  /* max 64, holds N-1 ACs */
-                    for(int i = 1; i < N; i++)
-                        abs_coefs[i - 1] = fabsf(block[i]);
-                    const float mad = quick_select_median(abs_coefs, N - 1);
-                    /* mad estimates 0.6745·sqrt(N)·σ_Y in unnormalized scale,
-                     * so per-pixel σ_Y² = (mad / 0.6745)² / N. */
-                    const float scale = mad / 0.6745f;
-                    sigma_y_sq = (scale * scale) / (float)N;
-                }
-                else
-                {
-                    float sum_sq = 0.0f;
-                    for(int i = 1; i < N; i++)
-                        sum_sq += block[i] * block[i];
-                    sigma_y_sq = sum_sq / ((float)(N - 1) * (float)N);
-                }
-
-                /* sigma_X^2 = max(sigma_Y^2 - sigma^2, 0)
-                 *
-                 * A1 (g_galosh_pass1_mode==1): replace cap-based safety net
-                 * with hierarchical empirical Bayes — when local σ_x is
-                 * unreliable (< σ_x_global), fall back to image-level prior.
-                 * Avoids λ → ∞ catastrophe in super-clean blocks without
-                 * the over-aggressive VisuShrink cap. */
-                const float sigma_x_sq_local = fmaxf(sigma_y_sq - sigma_sq, 0.0f);
-                const float sigma_x_sq = (g_galosh_pass1_mode == 1)
-                  ? fmaxf(sigma_x_sq_local, sigma_x_sq_global)
-                  : sigma_x_sq_local;
-
-                /* BayesShrink threshold (in unnormalized WHT scale) */
-                float lambda;
-                if(sigma_x_sq < 1e-10f)
-                {
-                    /* Flat block: kill all AC (only noise). In A1 mode this
-                     * branch is effectively unreachable (sigma_x_sq_global is
-                     * clamped to >=1e-8), but kept as safety. */
-                    lambda = 1e30f;
-                }
-                else
-                {
-                    /* lambda = sigma^2 / sigma_x scaled by sqrt(N) for unnormalized coef domain */
-                    lambda = (sigma_sq / sqrtf(sigma_x_sq)) * sqrtf((float)N);
-                    if(g_galosh_pass1_mode != 1)
-                    {
-                        /* Baseline VisuShrink cap retained for non-A1 mode. */
-                        const float lambda_max_unorm = lambda_max * sqrtf((float)N);
-                        if(lambda > lambda_max_unorm) lambda = lambda_max_unorm;
-                    }
-                }
-
-                /* Hard threshold: zero coefficients below lambda, preserve DC */
-                int n_nonzero = 1; /* DC always kept */
-                for(int i = 1; i < N; i++)
-                {
-                    if(fabsf(block[i]) < lambda)
-                        block[i] = 0.0f;
-                    else
-                        n_nonzero++;
-                }
-
-                /* Inverse 2D WHT (with normalization: divide by N) */
-                wht_fn(block, 1);
-
-                /* Overlap-add with Kaiser window + per-block sparsity
-                 * weight (= 1/n_nonzero, BLS-GSM PointSC convention). */
-                const float weight = 1.0f / (float)n_nonzero;
-
-                for(int dy = 0; dy < B; dy++)
-                    for(int dx = 0; dx < B; dx++)
-                    {
-                        const int pos = (ref_r + dy) * width + (ref_c + dx);
-                        const float kw = kaiser[dy * B + dx];
-                        my_numer[pos] += weight * kw * block[dy * B + dx];
-                        my_denom[pos] += weight * kw;
-                    }
+                const int ref_r = ri * stride;
+                for(int ref_c = 0; ref_c <= cmax; ref_c += stride)
+                    galosh_pass1_block_body(input, my_numer, my_denom, width,
+                        ref_r, ref_c, B, N, stride, wht_fn, kaiser, sigma_sq,
+                        lambda_max, use_robust_shrink, sigma_smooth, n_blk_x,
+                        sigma_x_sq_global, row_base);
             }
         }
+        else
+        {
+            float *my_numer = t_numer[tid];
+            float *my_denom = t_denom[tid];
+            #pragma omp for schedule(dynamic, 4)
+            for(int ref_r = 0; ref_r <= rmax; ref_r += stride)
+                for(int ref_c = 0; ref_c <= cmax; ref_c += stride)
+                    galosh_pass1_block_body(input, my_numer, my_denom, width,
+                        ref_r, ref_c, B, N, stride, wht_fn, kaiser, sigma_sq,
+                        lambda_max, use_robust_shrink, sigma_smooth, n_blk_x,
+                        sigma_x_sq_global, 0);
+        }
     }  /* end omp parallel */
-
-    /* Parallel reduction across threads + per-pixel normalization in one
-     * pass.  Replaces the legacy omp-critical merge (which was sequential
-     * O(npix * n_threads)) with a thread-parallel sum, fixing the merge
-     * bottleneck on multi-core machines. */
-    #pragma omp parallel for schedule(static)
-    for(int i = 0; i < npix; i++)
+    GALOSH_PROF_END(P5a_loop);
+    GALOSH_PROF_BEGIN(P5a_merge);
+    if(use_tiles)
     {
-        float n = 0.0f, d = 0.0f;
+        #pragma omp parallel for schedule(static)
+        for(int y = 0; y < height; y++)
+        {
+            /* Owner of block rows starting at y; walk back over the
+             * at-most-one preceding tile whose B-row halo covers y. */
+            int lo = 0, hi = n_threads_max - 1;
+            while(lo < hi)
+            {
+                const int m = (lo + hi + 1) / 2;
+                if(tile_start[m] <= y) lo = m; else hi = m - 1;
+            }
+            const int owner = lo;
+            int first = owner;
+            while(first > 0 && tile_end[first - 1] > y) first--;
+            const size_t row_base = (size_t)y * (size_t)width;
+            for(int x = 0; x < width; x++)
+            {
+                float n = 0.0f, d = 0.0f;
+                for(int t = first; t <= owner; t++)
+                {
+                    if(y < tile_start[t] || y >= tile_end[t]) continue;
+                    const size_t off = tile_off[t]
+                        + (size_t)(y - tile_start[t]) * (size_t)width + (size_t)x;
+                    n += tile_numer[off];
+                    d += tile_denom[off];
+                }
+                const size_t pos = row_base + (size_t)x;
+                output[pos] = (d > 1e-10f) ? n / d : input[pos];
+            }
+        }
+    }
+    else
+    {
+        #pragma omp parallel for schedule(static)
+        for(int i = 0; i < npix; i++)
+        {
+            float n = 0.0f, d = 0.0f;
+            for(int t = 0; t < n_threads_max; t++)
+            {
+                n += t_numer[t][i];
+                d += t_denom[t][i];
+            }
+            output[i] = (d > 1e-10f) ? n / d : input[i];
+        }
+    }
+    GALOSH_PROF_END(P5a_merge);
+    GALOSH_PROF_BEGIN(P5a_free);
+    if(use_tiles)
+    {
+        dt_free_align(tile_numer); dt_free_align(tile_denom);
+        free(tile_i0); free(tile_i1); free(tile_start); free(tile_end); free(tile_off);
+    }
+    else
+    {
         for(int t = 0; t < n_threads_max; t++)
         {
-            n += t_numer[t][i];
-            d += t_denom[t][i];
+            dt_free_align(t_numer[t]);
+            dt_free_align(t_denom[t]);
         }
-        output[i] = (d > 1e-10f) ? n / d : input[i];
+        free(t_numer); free(t_denom);
     }
-
-    for(int t = 0; t < n_threads_max; t++)
-    {
-        dt_free_align(t_numer[t]);
-        dt_free_align(t_denom[t]);
-    }
-    free(t_numer);
-    free(t_denom);
-    if(sigma_smooth) dt_free_align(sigma_smooth);
+    GALOSH_PROF_END(P5a_free);
 }
 
 /* [ARCHIVED] galosh_pass1 — backward-compat wrapper that forces
@@ -2488,7 +2826,7 @@ static inline void galosh_pass1(const float *restrict input,
 {
     galosh_pass1_blocked(input, output, width, height,
                           sigma_strength, GALOSH_BLOCK_SIZE, stride,
-                          /*use_robust_shrink=*/0);
+                          /*use_robust_shrink=*/0, /*tiled_losh=*/0);
 }
 
 /* ================================================================
@@ -2529,6 +2867,56 @@ static inline void galosh_pass1(const float *restrict input,
  * galosh_pass12_multiorient_blocked (Phase 4(a) K13) and from
  * galosh_pass2 / galosh_pass2_multiorient (Phase 4(c) K15).
  * ================================================================ */
+/* One pass2 block; see galosh_pass1_block_body for the row_base contract. */
+static inline void galosh_pass2_block_body(
+    const float *restrict noisy, const float *restrict pilot,
+    float *restrict my_numer, float *restrict my_denom, const int width,
+    const int ref_r, const int ref_c, const int B, const int N,
+    void (*wht_fn)(float *, int), const float *restrict kaiser,
+    const float sigma_sq_unorm, const float wiener_floor, const int row_base)
+{
+    float blk_noisy[GALOSH_BLOCK_PIXELS];
+    float blk_pilot[GALOSH_BLOCK_PIXELS];
+    for(int dy = 0; dy < B; dy++)
+    {
+        memcpy(blk_noisy + dy * B, noisy + (ref_r + dy) * width + ref_c,
+               B * sizeof(float));
+        memcpy(blk_pilot + dy * B, pilot + (ref_r + dy) * width + ref_c,
+               B * sizeof(float));
+    }
+    wht_fn(blk_noisy, 0);
+    wht_fn(blk_pilot, 0);
+
+    float wiener_energy = 0.0f;
+    for(int i = 0; i < N; i++)
+    {
+        float w;
+        if(i == 0)
+        {
+            w = 1.0f; /* DC protected */
+        }
+        else
+        {
+            const float s2 = blk_pilot[i] * blk_pilot[i];
+            w = s2 / (s2 + sigma_sq_unorm);
+            if(w < wiener_floor) w = wiener_floor;
+        }
+        blk_noisy[i] *= w;
+        wiener_energy += w * w;
+    }
+    wht_fn(blk_noisy, 1);
+
+    const float weight = 1.0f / fmaxf(wiener_energy, 1e-6f);
+    for(int dy = 0; dy < B; dy++)
+        for(int dx = 0; dx < B; dx++)
+        {
+            const int pos = (ref_r + dy - row_base) * width + (ref_c + dx);
+            const float kw = kaiser[dy * B + dx];
+            my_numer[pos] += weight * kw * blk_noisy[dy * B + dx];
+            my_denom[pos] += weight * kw;
+        }
+}
+
 static void galosh_pass2_blocked(const float *restrict noisy,
                                   const float *restrict pilot,
                                   float *restrict output,
@@ -2536,7 +2924,8 @@ static void galosh_pass2_blocked(const float *restrict noisy,
                                   const float sigma_strength,
                                   const float wiener_floor,
                                   const int block_size,
-                                  const int stride)
+                                  const int stride,
+                                   const int tiled_losh)
 {
     const int B = block_size;
     const int N = B * B;
@@ -2553,118 +2942,186 @@ static void galosh_pass2_blocked(const float *restrict noisy,
     /* Per-thread accumulation buffers (see pass1_blocked for rationale --
      * eliminates the omp-critical merge bottleneck via parallel-for
      * reduction across threads). */
+    GALOSH_PROF_BEGIN(P5b_alloc);
     const int n_threads_max = omp_get_max_threads();
-    float **t_numer = (float **)malloc(n_threads_max * sizeof(float *));
-    float **t_denom = (float **)malloc(n_threads_max * sizeof(float *));
-    if(!t_numer || !t_denom)
-    {
-        free(t_numer); free(t_denom);
-        memcpy(output, noisy, sizeof(float) * npix);
-        return;
-    }
+    const int use_tiles = tiled_losh && n_threads_max > 1;
+    float **t_numer = NULL, **t_denom = NULL;
     int t_alloc_ok = 1;
-    for(int t = 0; t < n_threads_max; t++)
+    int *tile_i0 = NULL, *tile_i1 = NULL, *tile_start = NULL, *tile_end = NULL;
+    size_t *tile_off = NULL;
+    float *tile_numer = NULL, *tile_denom = NULL;
+    if(use_tiles)
     {
-        t_numer[t] = (float *)dt_alloc_align(64, sizeof(float) * npix);
-        t_denom[t] = (float *)dt_alloc_align(64, sizeof(float) * npix);
-        if(!t_numer[t] || !t_denom[t]) { t_alloc_ok = 0; }
-        else { memset(t_numer[t], 0, sizeof(float) * npix);
-               memset(t_denom[t], 0, sizeof(float) * npix); }
+        const int n_ref = rmax / stride + 1;
+        const int nt = n_threads_max;
+        tile_i0 = (int *)malloc((size_t)nt * sizeof(int));
+        tile_i1 = (int *)malloc((size_t)nt * sizeof(int));
+        tile_start = (int *)malloc((size_t)nt * sizeof(int));
+        tile_end = (int *)malloc((size_t)nt * sizeof(int));
+        tile_off = (size_t *)malloc((size_t)nt * sizeof(size_t));
+        size_t cum = 0;
+        if(tile_i0 && tile_i1 && tile_start && tile_end && tile_off)
+        {
+            for(int t = 0; t < nt; t++)
+            {
+                const int i0 = (int)((long long)t * n_ref / nt);
+                const int i1 = (int)((long long)(t + 1) * n_ref / nt);
+                tile_i0[t] = i0;
+                tile_i1[t] = i1;
+                tile_start[t] = i0 * stride;
+                tile_end[t] = (i1 > i0) ? height < (i1 - 1) * stride + B
+                                         ? height : (i1 - 1) * stride + B
+                                       : tile_start[t];
+                tile_off[t] = cum;
+                if(tile_end[t] > tile_start[t])
+                    cum += (size_t)(tile_end[t] - tile_start[t]) * (size_t)width;
+            }
+            tile_numer = dt_alloc_align_float(cum);
+            tile_denom = dt_alloc_align_float(cum);
+            if(tile_numer && tile_denom)
+            {
+                memset(tile_numer, 0, cum * sizeof(float));
+                memset(tile_denom, 0, cum * sizeof(float));
+            }
+            else t_alloc_ok = 0;
+        }
+        else t_alloc_ok = 0;
+    }
+    else
+    {
+        t_numer = (float **)malloc(n_threads_max * sizeof(float *));
+        t_denom = (float **)malloc(n_threads_max * sizeof(float *));
+        if(!t_numer || !t_denom)
+        {
+            free(t_numer); free(t_denom);
+            memcpy(output, noisy, sizeof(float) * npix);
+            return;
+        }
+        for(int t = 0; t < n_threads_max; t++)
+        {
+            t_numer[t] = (float *)dt_alloc_align(64, sizeof(float) * npix);
+            t_denom[t] = (float *)dt_alloc_align(64, sizeof(float) * npix);
+            if(!t_numer[t] || !t_denom[t]) { t_alloc_ok = 0; }
+            else { memset(t_numer[t], 0, sizeof(float) * npix);
+                   memset(t_denom[t], 0, sizeof(float) * npix); }
+        }
     }
     if(!t_alloc_ok)
     {
-        for(int t = 0; t < n_threads_max; t++) {
-            if(t_numer[t]) dt_free_align(t_numer[t]);
-            if(t_denom[t]) dt_free_align(t_denom[t]);
+        if(use_tiles)
+        {
+            dt_free_align(tile_numer); dt_free_align(tile_denom);
+            free(tile_i0); free(tile_i1); free(tile_start); free(tile_end); free(tile_off);
         }
-        free(t_numer); free(t_denom);
+        else
+        {
+            for(int t = 0; t < n_threads_max; t++) {
+                if(t_numer[t]) dt_free_align(t_numer[t]);
+                if(t_denom[t]) dt_free_align(t_denom[t]);
+            }
+            free(t_numer); free(t_denom);
+        }
         memcpy(output, noisy, sizeof(float) * npix);
         return;
     }
-
+    GALOSH_PROF_END(P5b_alloc);
+    GALOSH_PROF_BEGIN(P5b_loop);
     /* sigma^2 in unnormalized WHT domain: sigma^2 * N */
     const float sigma_sq_unorm = sigma_strength * sigma_strength * (float)N;
 
     #pragma omp parallel
     {
         const int tid = omp_get_thread_num();
-        float *my_numer = t_numer[tid];
-        float *my_denom = t_denom[tid];
-
-        #pragma omp for schedule(dynamic, 4)
-        for(int ref_r = 0; ref_r <= rmax; ref_r += stride)
+        if(use_tiles)
         {
-            for(int ref_c = 0; ref_c <= cmax; ref_c += stride)
+            float *my_numer = tile_numer + tile_off[tid];
+            float *my_denom = tile_denom + tile_off[tid];
+            const int row_base = tile_start[tid];
+            for(int ri = tile_i0[tid]; ri < tile_i1[tid]; ri++)
             {
-                float blk_noisy[GALOSH_BLOCK_PIXELS];
-                float blk_pilot[GALOSH_BLOCK_PIXELS];
-                for(int dy = 0; dy < B; dy++)
-                {
-                    memcpy(blk_noisy + dy * B,
-                           noisy + (ref_r + dy) * width + ref_c,
-                           B * sizeof(float));
-                    memcpy(blk_pilot + dy * B,
-                           pilot + (ref_r + dy) * width + ref_c,
-                           B * sizeof(float));
-                }
-
-                wht_fn(blk_noisy, 0);
-                wht_fn(blk_pilot, 0);
-
-                float wiener_energy = 0.0f;
-                for(int i = 0; i < N; i++)
-                {
-                    float w;
-                    if(i == 0)
-                    {
-                        w = 1.0f; /* DC protected */
-                    }
-                    else
-                    {
-                        const float s2 = blk_pilot[i] * blk_pilot[i];
-                        w = s2 / (s2 + sigma_sq_unorm);
-                        if(w < wiener_floor) w = wiener_floor;
-                    }
-                    blk_noisy[i] *= w;
-                    wiener_energy += w * w;
-                }
-
-                wht_fn(blk_noisy, 1);
-
-                const float weight = 1.0f / fmaxf(wiener_energy, 1e-6f);
-                for(int dy = 0; dy < B; dy++)
-                    for(int dx = 0; dx < B; dx++)
-                    {
-                        const int pos = (ref_r + dy) * width + (ref_c + dx);
-                        const float kw = kaiser[dy * B + dx];
-                        my_numer[pos] += weight * kw * blk_noisy[dy * B + dx];
-                        my_denom[pos] += weight * kw;
-                    }
+                const int ref_r = ri * stride;
+                for(int ref_c = 0; ref_c <= cmax; ref_c += stride)
+                    galosh_pass2_block_body(noisy, pilot, my_numer, my_denom, width,
+                        ref_r, ref_c, B, N, wht_fn, kaiser, sigma_sq_unorm,
+                        wiener_floor, row_base);
             }
         }
+        else
+        {
+            float *my_numer = t_numer[tid];
+            float *my_denom = t_denom[tid];
+            #pragma omp for schedule(dynamic, 4)
+            for(int ref_r = 0; ref_r <= rmax; ref_r += stride)
+                for(int ref_c = 0; ref_c <= cmax; ref_c += stride)
+                    galosh_pass2_block_body(noisy, pilot, my_numer, my_denom, width,
+                        ref_r, ref_c, B, N, wht_fn, kaiser, sigma_sq_unorm,
+                        wiener_floor, 0);
+        }
     }  /* end omp parallel */
-
-    /* Parallel reduction + per-pixel normalization (replaces omp-critical
-     * merge -- see pass1_blocked). */
-    #pragma omp parallel for schedule(static)
-    for(int i = 0; i < npix; i++)
+    GALOSH_PROF_END(P5b_loop);
+    GALOSH_PROF_BEGIN(P5b_merge);
+    if(use_tiles)
     {
-        float n = 0.0f, d = 0.0f;
+        #pragma omp parallel for schedule(static)
+        for(int y = 0; y < height; y++)
+        {
+            int lo = 0, hi = n_threads_max - 1;
+            while(lo < hi)
+            {
+                const int m = (lo + hi + 1) / 2;
+                if(tile_start[m] <= y) lo = m; else hi = m - 1;
+            }
+            const int owner = lo;
+            int first = owner;
+            while(first > 0 && tile_end[first - 1] > y) first--;
+            const size_t row_base = (size_t)y * (size_t)width;
+            for(int x = 0; x < width; x++)
+            {
+                float n = 0.0f, d = 0.0f;
+                for(int t = first; t <= owner; t++)
+                {
+                    if(y < tile_start[t] || y >= tile_end[t]) continue;
+                    const size_t off = tile_off[t]
+                        + (size_t)(y - tile_start[t]) * (size_t)width + (size_t)x;
+                    n += tile_numer[off];
+                    d += tile_denom[off];
+                }
+                const size_t pos = row_base + (size_t)x;
+                output[pos] = (d > 1e-10f) ? n / d : noisy[pos];
+            }
+        }
+    }
+    else
+    {
+        #pragma omp parallel for schedule(static)
+        for(int i = 0; i < npix; i++)
+        {
+            float n = 0.0f, d = 0.0f;
+            for(int t = 0; t < n_threads_max; t++)
+            {
+                n += t_numer[t][i];
+                d += t_denom[t][i];
+            }
+            output[i] = (d > 1e-10f) ? n / d : noisy[i];
+        }
+    }
+    GALOSH_PROF_END(P5b_merge);
+    GALOSH_PROF_BEGIN(P5b_free);
+    if(use_tiles)
+    {
+        dt_free_align(tile_numer); dt_free_align(tile_denom);
+        free(tile_i0); free(tile_i1); free(tile_start); free(tile_end); free(tile_off);
+    }
+    else
+    {
         for(int t = 0; t < n_threads_max; t++)
         {
-            n += t_numer[t][i];
-            d += t_denom[t][i];
+            dt_free_align(t_numer[t]);
+            dt_free_align(t_denom[t]);
         }
-        output[i] = (d > 1e-10f) ? n / d : noisy[i];
+        free(t_numer); free(t_denom);
     }
-
-    for(int t = 0; t < n_threads_max; t++)
-    {
-        dt_free_align(t_numer[t]);
-        dt_free_align(t_denom[t]);
-    }
-    free(t_numer);
-    free(t_denom);
+    GALOSH_PROF_END(P5b_free);
 }
 
 /* [ARCHIVED] galosh_pass2_ex — Pass2 wrapper with caller-specified
@@ -2682,7 +3139,7 @@ static inline void galosh_pass2_ex(const float *restrict noisy,
 {
     galosh_pass2_blocked(noisy, pilot, output, width, height,
                           sigma_strength, wiener_floor,
-                          GALOSH_BLOCK_SIZE, stride);
+                          GALOSH_BLOCK_SIZE, stride, /*tiled_losh=*/0);
 }
 
 /* [LATEST: GALOSH_RAW_H/YUV_G] body of galosh_pass2 (forward decl above).
@@ -3342,6 +3799,874 @@ static void galosh_loess_chroma_3ch_r(
 }
 
 /* =================================================================
+ * [opt2] Shared bilateral-weight LUT: exp(-d^2 / (2*BW^2)) = exp(-x^2/2)
+ * with x = |d| / BW.  Built once per process (before any OpenMP region),
+ * table is domain-independent; only the x scale depends on BW.  Used by
+ * both the AVX2 LUT gather path in the full-res LOESS kernel (a) and the
+ * LUT-ized K16 joint-bilateral upsample (b).  Linear interpolation keeps
+ * the error ~h^2/8 (2e-6 at the default shift 8; 3e-8 at shift 11).
+ *
+ * Opt-in only; the canonical libm paths are untouched when the gates are off.
+ * ================================================================= */
+#ifndef GALOSH_EXP_LUT_SHIFT
+/* 8 steps/unit x -> 16 KiB table, L1-resident on Zen 3.  Measured ~5–10%
+ * faster than a 128 KiB L2-resident table (shift 11); linear-interp error
+ * ~2e-6 (~128 dB PSNR), far inside the 0.05 dB gate.  Larger values remain
+ * available via -DGALOSH_EXP_LUT_SHIFT=11 for near-float32-ulp fidelity. */
+#define GALOSH_EXP_LUT_SHIFT 8
+#endif
+#define GALOSH_EXP_LUT_SCALE (1 << GALOSH_EXP_LUT_SHIFT)
+#define GALOSH_EXP_LUT_XMAX_SHIFT 4       /* x_max = 16; exp(-128) ~ 5e-56 */
+#define GALOSH_EXP_LUT_XMAX ((float)(1 << GALOSH_EXP_LUT_XMAX_SHIFT))
+#define GALOSH_EXP_LUT_N \
+  ((1 << (GALOSH_EXP_LUT_XMAX_SHIFT + GALOSH_EXP_LUT_SHIFT)) + 2)
+
+static float galosh_bilat_exp_lut[GALOSH_EXP_LUT_N];
+static int   galosh_bilat_exp_lut_ready = 0;
+
+static void galosh_bilat_exp_lut_init(void)
+{
+  if(galosh_bilat_exp_lut_ready) return;
+  const float inv_scale = 1.0f / (float)GALOSH_EXP_LUT_SCALE;
+  for(int i = 0; i < GALOSH_EXP_LUT_N; i++)
+  {
+    const float x = (float)i * inv_scale;
+    galosh_bilat_exp_lut[i] = expf(-0.5f * x * x);
+  }
+  galosh_bilat_exp_lut_ready = 1;
+}
+
+/* Scalar LUT evaluation.  `sigma_inv` = 1 / BW.  Kept in the same operation
+ * order as the original expf path (`(d*d)*inv_2sigma_sq`). */
+static inline float galosh_bilat_exp_lut_eval(const float d, const float sigma_inv)
+{
+  const float x = fabsf(d) * sigma_inv * (float)GALOSH_EXP_LUT_SCALE;
+  if(x >= (float)(GALOSH_EXP_LUT_N - 2)) return 0.0f;
+  const int i = (int)x;
+  const float f = x - (float)i;
+  const float *t = galosh_bilat_exp_lut + i;
+  return t[0] + f * (t[1] - t[0]);
+}
+
+/* =================================================================
+ * [opt/cpu-simd] AVX2 tap-vectorized 3-channel LOESS for the FULL-res
+ * chroma ladder only.
+ *
+ * The scalar galosh_loess_chroma_3ch_r() above traverses one output pixel
+ * at a time and therefore redoes the same (2R+1)^2 tap loads 8x over for
+ * 8 adjacent output pixels.  Here the loops are restructured: dy,dx are
+ * outer and a vector of 8 adjacent interior output x pixels is advanced
+ * per tap.  Each tap does 4 contiguous 32-byte loads + one 8-lane bilateral
+ * exp (glibc libmvec _ZGVdN8v_expf when present, scalar expf fallback) and
+ * 9 vector accumulators.  Tap order, FMA contraction and the final
+ * regression algebra mirror the scalar kernel lane-for-lane; boundary and
+ * tail pixels fall back to the untouched scalar formulation.
+ *
+ * Gated at runtime by GALOSH_FULL_LOESS_SIMD=1 and reached ONLY through
+ * galosh_loess_chroma_3ch_r_full_dispatch(), which is called exclusively by
+ * galosh_chroma_anchor_from_level() (the --chroma-res=full ladder).  The
+ * canonical --chroma-res=half path never reaches this code.
+ * ================================================================= */
+/* =================================================================
+ * [opt2/arm-neon] NEON 4-wide tap-vectorized 3-channel LOESS for the
+ * FULL-res chroma ladder only (aarch64).
+ *
+ * Same loop restructure as the AVX2 kernel above, but with 4 adjacent
+ * interior output x pixels per tap (float32x4_t / vld1q_f32).  For each
+ * tap the 4 plane loads are shared across all 4 output lanes and the 9
+ * accumulator updates are NEON vector ops.  The bilateral exp is either
+ * 4 scalar expf calls (GALOSH_ARM_LOESS_EXP=scalar, reference-accuracy)
+ * or a NEON polynomial/range-reduction approximation (default, poly).
+ * Boundary and interior-tail pixels use the untouched scalar formula.
+ *
+ * Gated at runtime by GALOSH_ARM_LOESS_NEON=1 and reached ONLY through
+ * galosh_loess_chroma_3ch_r_full_dispatch().  The x86 AVX2 path below is
+ * unchanged (and unreachable on aarch64); the canonical half-res path
+ * never reaches either SIMD kernel.
+ * ================================================================= */
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)) && \
+    !defined(GALOSH_NO_LOESS_SIMD)
+  #define GALOSH_HAS_ARM_LOESS_NEON 1
+  #include <arm_neon.h>
+
+  static inline int galosh_arm_loess_neon_enabled(void)
+  {
+    static int cached = -1;
+    if(cached < 0)
+    {
+      const char *e = getenv("GALOSH_ARM_LOESS_NEON");
+      cached = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return cached;
+  }
+
+  /* 0 = scalar expf per lane, 1 = NEON polynomial (default),
+   * 2 = shared 16 KiB exp(-x^2/2) LUT with scalar per-lane gather. */
+  static inline int galosh_arm_loess_exp_mode(void)
+  {
+    static int cached = -1;
+    if(cached < 0)
+    {
+      const char *e = getenv("GALOSH_ARM_LOESS_EXP");
+      cached = (e && (e[0] == 's' || e[0] == 'S')) ? 0
+             : (e && (e[0] == 'l' || e[0] == 'L')) ? 2 : 1;
+    }
+    return cached;
+  }
+
+  static inline float32x4_t galosh_neon_exp4_scalar(float32x4_t x)
+  {
+    float t[4];
+    vst1q_f32(t, x);
+    t[0] = expf(t[0]); t[1] = expf(t[1]);
+    t[2] = expf(t[2]); t[3] = expf(t[3]);
+    return vld1q_f32(t);
+  }
+
+  /* exp(-x) for x >= 0.  Range-reduce with k = round(x*log2(e)),
+   * r = x - k*ln2 in [-ln2/2, ln2/2], degree-5 Taylor for exp(-r), then
+   * scale by 2^-k via the float exponent field.  Max relative error
+   * ~3e-6, far inside the 0.05 dB correctness gate. */
+  static inline float32x4_t galosh_neon_exp4_poly(float32x4_t x)
+  {
+    const float32x4_t LOG2E = vdupq_n_f32(1.4426950408889634f);
+    const float32x4_t LN2   = vdupq_n_f32(0.6931471805599453f);
+    float32x4_t kf = vrndnq_f32(vmulq_f32(x, LOG2E));
+    kf = vminq_f32(vdupq_n_f32(126.f), vmaxq_f32(vdupq_n_f32(0.f), kf));
+    const int32x4_t k = vcvtq_s32_f32(kf);
+    float32x4_t r = vsubq_f32(x, vmulq_f32(kf, LN2));
+    r = vminq_f32(vdupq_n_f32(0.347f), vmaxq_f32(vdupq_n_f32(-0.347f), r));
+
+    float32x4_t p = vdupq_n_f32(-1.0f / 120.0f);
+    p = vmlaq_f32(vdupq_n_f32( 1.0f /  24.0f), r, p);
+    p = vmlaq_f32(vdupq_n_f32(-1.0f /   6.0f), r, p);
+    p = vmlaq_f32(vdupq_n_f32( 1.0f /   2.0f), r, p);
+    p = vmlaq_f32(vdupq_n_f32(-1.0f),           r, p);
+    p = vmlaq_f32(vdupq_n_f32( 1.0f),           r, p);
+
+    const int32x4_t e = vshlq_n_s32(vsubq_s32(vdupq_n_s32(127), k), 23);
+    return vmulq_f32(p, vreinterpretq_f32_s32(e));
+  }
+
+  /* exp(-d^2/(2*BW^2)) from the shared LUT (same table as the x86 VLUT and
+   * the LUT-ized K16: exp(-0.5*t^2), t = |d|/BW).  NEON has no float gather,
+   * so this is a scalar per-lane indexed load + linear interpolation -- an
+   * A/B experiment against the polynomial, not an assumed win. */
+  static inline float32x4_t galosh_neon_exp4_lut(
+      float32x4_t dY, float32x4_t sigma_inv, float32x4_t scale)
+  {
+    const float32x4_t xs =
+        vmulq_f32(vmulq_f32(vabsq_f32(dY), sigma_inv), scale);
+    float xa[4], wa[4];
+    int ix[4];
+    vst1q_f32(xa, xs);
+    vst1q_s32(ix, vcvtq_s32_f32(
+        vminq_f32(xs, vdupq_n_f32((float)(GALOSH_EXP_LUT_N - 2)))));
+    const float xlim = (float)(GALOSH_EXP_LUT_N - 2);
+    for(int i = 0; i < 4; i++)
+    {
+      if(xa[i] >= xlim) { wa[i] = 0.0f; continue; }
+      const int j = ix[i];
+      wa[i] = galosh_bilat_exp_lut[j]
+            + (xa[i] - (float)j) *
+              (galosh_bilat_exp_lut[j + 1] - galosh_bilat_exp_lut[j]);
+    }
+    return vld1q_f32(wa);
+  }
+
+  static void galosh_loess_chroma_3ch_r_arm_neon(
+      const float *restrict y_guide,
+      const float *restrict c1_in,
+      const float *restrict c2_in,
+      const float *restrict c3_in,
+      float *restrict c1_out,
+      float *restrict c2_out,
+      float *restrict c3_out,
+      const int width, const int height,
+      const float strength_c, const int R, const float BW)
+  {
+    const float eps_gat = strength_c * strength_c * GALOSH_LOESS_TAU_SQ_INV;
+    const float inv_2sigma_sq = 1.0f / (2.0f * BW * BW);
+
+    const int x0_int = (R < width)  ? R          : width;
+    const int x1_int = (width  > R) ? width - R  : 0;
+    const int y0_int = (R < height) ? R          : height;
+    const int y1_int = (height > R) ? height - R : 0;
+    const int xvec_end = x0_int + 4 * ((x1_int - x0_int) / 4);
+
+    const int exp_mode = galosh_arm_loess_exp_mode();
+    if(exp_mode == 2) galosh_bilat_exp_lut_init();
+    const float32x4_t vzero   = vdupq_n_f32(0.f);
+    const float32x4_t vneg1   = vdupq_n_f32(-1.f);
+    const float32x4_t veps    = vdupq_n_f32(eps_gat);
+    const float32x4_t vinv2s  = vdupq_n_f32(inv_2sigma_sq);
+    const float32x4_t vsigma_inv = vdupq_n_f32(1.0f / BW);
+    const float32x4_t vscale  = vdupq_n_f32((float)GALOSH_EXP_LUT_SCALE);
+    const float32x4_t vone    = vdupq_n_f32(1.f);
+    const float32x4_t vwfloor = vdupq_n_f32(1e-10f);
+    const float32x4_t vdfloor = vdupq_n_f32(1e-6f);
+
+    DT_OMP_FOR()
+    for(int y = 0; y < height; y++)
+    {
+      const int y_interior = (y >= y0_int && y < y1_int);
+
+      /* ---- 4 adjacent interior output pixels per tap ---- */
+      if(y_interior && xvec_end > x0_int)
+      {
+        for(int x = x0_int; x < xvec_end; x += 4)
+        {
+          const size_t cx = (size_t)y * width + x;
+          const float32x4_t Yc = vld1q_f32(y_guide + cx);
+
+          float32x4_t sW = vzero, sY = vzero, sYY = vzero;
+          float32x4_t sC1 = vzero, sC2 = vzero, sC3 = vzero;
+          float32x4_t sYC1 = vzero, sYC2 = vzero, sYC3 = vzero;
+#ifdef GALOSH_CHROMA_CLAMP
+          float32x4_t lo1 = vdupq_n_f32(1e30f), lo2 = vdupq_n_f32(1e30f),
+                      lo3 = vdupq_n_f32(1e30f);
+          float32x4_t hi1 = vdupq_n_f32(-1e30f), hi2 = vdupq_n_f32(-1e30f),
+                      hi3 = vdupq_n_f32(-1e30f);
+#endif
+
+          for(int dy = -R; dy <= R; dy++)
+          {
+            const size_t row_off = (size_t)(y + dy) * width;
+            const float *rowY  = y_guide + row_off;
+            const float *rowC1 = c1_in   + row_off;
+            const float *rowC2 = c2_in   + row_off;
+            const float *rowC3 = c3_in   + row_off;
+            for(int dx = -R; dx <= R; dx++)
+            {
+              const float32x4_t Yi  = vld1q_f32(rowY  + x + dx);
+              const float32x4_t C1i = vld1q_f32(rowC1 + x + dx);
+              const float32x4_t C2i = vld1q_f32(rowC2 + x + dx);
+              const float32x4_t C3i = vld1q_f32(rowC3 + x + dx);
+              /* scalar order: expf(((-dY) * dY) * inv_2sigma_sq) */
+              const float32x4_t dY = vsubq_f32(Yi, Yc);
+              const float32x4_t arg =
+                  vmulq_f32(vmulq_f32(vmulq_f32(dY, vneg1), dY), vinv2s);
+              /* exp_mode 0 feeds the negative arg straight to expf; the
+               * polynomial form expects x = -arg >= 0. */
+              const float32x4_t w = exp_mode == 2
+                  ? galosh_neon_exp4_lut(dY, vsigma_inv, vscale)
+                  : exp_mode
+                      ? galosh_neon_exp4_poly(vnegq_f32(arg))
+                      : galosh_neon_exp4_scalar(arg);
+              sW   = vaddq_f32(sW, w);
+              sY   = vaddq_f32(sY, vmulq_f32(w, Yi));
+              sYY  = vaddq_f32(sYY, vmulq_f32(vmulq_f32(w, Yi), Yi));
+              sC1  = vaddq_f32(sC1, vmulq_f32(w, C1i));
+              sC2  = vaddq_f32(sC2, vmulq_f32(w, C2i));
+              sC3  = vaddq_f32(sC3, vmulq_f32(w, C3i));
+              sYC1 = vaddq_f32(sYC1, vmulq_f32(vmulq_f32(w, Yi), C1i));
+              sYC2 = vaddq_f32(sYC2, vmulq_f32(vmulq_f32(w, Yi), C2i));
+              sYC3 = vaddq_f32(sYC3, vmulq_f32(vmulq_f32(w, Yi), C3i));
+#ifdef GALOSH_CHROMA_CLAMP
+              lo1 = vminq_f32(lo1, C1i); hi1 = vmaxq_f32(hi1, C1i);
+              lo2 = vminq_f32(lo2, C2i); hi2 = vmaxq_f32(hi2, C2i);
+              lo3 = vminq_f32(lo3, C3i); hi3 = vmaxq_f32(hi3, C3i);
+#endif
+            }
+          }
+
+          const float32x4_t invW =
+              vdivq_f32(vone, vmaxq_f32(sW, vwfloor));
+          const float32x4_t meanY  = vmulq_f32(sY,  invW);
+          const float32x4_t meanYY = vmulq_f32(sYY, invW);
+          const float32x4_t meanC1 = vmulq_f32(sC1, invW);
+          const float32x4_t meanC2 = vmulq_f32(sC2, invW);
+          const float32x4_t meanC3 = vmulq_f32(sC3, invW);
+          const float32x4_t meanYC1 = vmulq_f32(sYC1, invW);
+          const float32x4_t meanYC2 = vmulq_f32(sYC2, invW);
+          const float32x4_t meanYC3 = vmulq_f32(sYC3, invW);
+
+          const float32x4_t varY =
+              vmaxq_f32(vsubq_f32(meanYY, vmulq_f32(meanY, meanY)), vzero);
+          const float32x4_t invDenom =
+              vdivq_f32(vone, vmaxq_f32(vaddq_f32(varY, veps), vdfloor));
+
+          const float32x4_t a1 = vmulq_f32(
+              vsubq_f32(meanYC1, vmulq_f32(meanY, meanC1)), invDenom);
+          const float32x4_t a2 = vmulq_f32(
+              vsubq_f32(meanYC2, vmulq_f32(meanY, meanC2)), invDenom);
+          const float32x4_t a3 = vmulq_f32(
+              vsubq_f32(meanYC3, vmulq_f32(meanY, meanC3)), invDenom);
+          const float32x4_t b1 = vsubq_f32(meanC1, vmulq_f32(a1, meanY));
+          const float32x4_t b2 = vsubq_f32(meanC2, vmulq_f32(a2, meanY));
+          const float32x4_t b3 = vsubq_f32(meanC3, vmulq_f32(a3, meanY));
+
+          float32x4_t oc1 = vaddq_f32(vmulq_f32(a1, Yc), b1);
+          float32x4_t oc2 = vaddq_f32(vmulq_f32(a2, Yc), b2);
+          float32x4_t oc3 = vaddq_f32(vmulq_f32(a3, Yc), b3);
+#ifdef GALOSH_CHROMA_CLAMP
+          oc1 = vminq_f32(vmaxq_f32(oc1, lo1), hi1);
+          oc2 = vminq_f32(vmaxq_f32(oc2, lo2), hi2);
+          oc3 = vminq_f32(vmaxq_f32(oc3, lo3), hi3);
+#endif
+          vst1q_f32(c1_out + cx, oc1);
+          vst1q_f32(c2_out + cx, oc2);
+          vst1q_f32(c3_out + cx, oc3);
+        }
+      }
+
+      /* ---- boundary pixels + interior tail: untouched scalar formulation ---- */
+      for(int x = 0; x < width; x++)
+      {
+        if(y_interior && x >= x0_int && x < xvec_end) continue;
+
+        const size_t cx = (size_t)y * width + x;
+        const float Y_c = y_guide[cx];
+
+        float sumW = 0.f, sumY = 0.f, sumYY = 0.f;
+        float sumC1 = 0.f, sumC2 = 0.f, sumC3 = 0.f;
+        float sumYC1 = 0.f, sumYC2 = 0.f, sumYC3 = 0.f;
+#ifdef GALOSH_CHROMA_CLAMP
+        float lo1= 1e30f, lo2= 1e30f, lo3= 1e30f, hi1=-1e30f, hi2=-1e30f, hi3=-1e30f;
+#endif
+
+        if(y_interior && x >= x0_int && x < x1_int)
+        {
+          for(int dy = -R; dy <= R; dy++)
+          {
+            const size_t row_off = (size_t)(y + dy) * width;
+            const float *rowY  = y_guide + row_off;
+            const float *rowC1 = c1_in   + row_off;
+            const float *rowC2 = c2_in   + row_off;
+            const float *rowC3 = c3_in   + row_off;
+            for(int dx = -R; dx <= R; dx++)
+            {
+              const int xi = x + dx;
+              const float Yi  = rowY [xi];
+              const float C1i = rowC1[xi];
+              const float C2i = rowC2[xi];
+              const float C3i = rowC3[xi];
+              const float dY  = Yi - Y_c;
+              const float w   = expf(-dY * dY * inv_2sigma_sq);
+              sumW   += w;
+              sumY   += w * Yi;
+              sumYY  += w * Yi * Yi;
+              sumC1  += w * C1i;
+              sumC2  += w * C2i;
+              sumC3  += w * C3i;
+              sumYC1 += w * Yi * C1i;
+              sumYC2 += w * Yi * C2i;
+              sumYC3 += w * Yi * C3i;
+#ifdef GALOSH_CHROMA_CLAMP
+              if(1){ if(C1i<lo1)lo1=C1i; if(C1i>hi1)hi1=C1i;
+                            if(C2i<lo2)lo2=C2i; if(C2i>hi2)hi2=C2i;
+                            if(C3i<lo3)lo3=C3i; if(C3i>hi3)hi3=C3i; }
+#endif
+            }
+          }
+        }
+        else
+        {
+          for(int dy = -R; dy <= R; dy++)
+          {
+            const int yi = reflect_idx(y + dy, height);
+            const size_t row_off = (size_t)yi * width;
+            const float *rowY  = y_guide + row_off;
+            const float *rowC1 = c1_in   + row_off;
+            const float *rowC2 = c2_in   + row_off;
+            const float *rowC3 = c3_in   + row_off;
+            for(int dx = -R; dx <= R; dx++)
+            {
+              const int xi = reflect_idx(x + dx, width);
+              const float Yi  = rowY [xi];
+              const float C1i = rowC1[xi];
+              const float C2i = rowC2[xi];
+              const float C3i = rowC3[xi];
+              const float dY  = Yi - Y_c;
+              const float w   = expf(-dY * dY * inv_2sigma_sq);
+              sumW   += w;
+              sumY   += w * Yi;
+              sumYY  += w * Yi * Yi;
+              sumC1  += w * C1i;
+              sumC2  += w * C2i;
+              sumC3  += w * C3i;
+              sumYC1 += w * Yi * C1i;
+              sumYC2 += w * Yi * C2i;
+              sumYC3 += w * Yi * C3i;
+#ifdef GALOSH_CHROMA_CLAMP
+              if(1){ if(C1i<lo1)lo1=C1i; if(C1i>hi1)hi1=C1i;
+                            if(C2i<lo2)lo2=C2i; if(C2i>hi2)hi2=C2i;
+                            if(C3i<lo3)lo3=C3i; if(C3i>hi3)hi3=C3i; }
+#endif
+            }
+          }
+        }
+
+        const float invW   = 1.0f / fmaxf(sumW, 1e-10f);
+        const float meanY  = sumY  * invW;
+        const float meanYY = sumYY * invW;
+        const float meanC1 = sumC1 * invW;
+        const float meanC2 = sumC2 * invW;
+        const float meanC3 = sumC3 * invW;
+        const float meanYC1 = sumYC1 * invW;
+        const float meanYC2 = sumYC2 * invW;
+        const float meanYC3 = sumYC3 * invW;
+
+        const float var_Y   = fmaxf(meanYY - meanY * meanY, 0.0f);
+        const float denom   = fmaxf(var_Y + eps_gat, 1e-6f);
+        const float inv_denom = 1.0f / denom;
+
+        const float a_c1 = (meanYC1 - meanY * meanC1) * inv_denom;
+        const float a_c2 = (meanYC2 - meanY * meanC2) * inv_denom;
+        const float a_c3 = (meanYC3 - meanY * meanC3) * inv_denom;
+        const float b_c1 = meanC1 - a_c1 * meanY;
+        const float b_c2 = meanC2 - a_c2 * meanY;
+        const float b_c3 = meanC3 - a_c3 * meanY;
+
+        float oc1 = a_c1 * Y_c + b_c1;
+        float oc2 = a_c2 * Y_c + b_c2;
+        float oc3 = a_c3 * Y_c + b_c3;
+#ifdef GALOSH_CHROMA_CLAMP
+        if(hi1>=lo1) oc1 = fminf(fmaxf(oc1, lo1), hi1);
+        if(hi2>=lo2) oc2 = fminf(fmaxf(oc2, lo2), hi2);
+        if(hi3>=lo3) oc3 = fminf(fmaxf(oc3, lo3), hi3);
+#endif
+        c1_out[cx] = oc1;
+        c2_out[cx] = oc2;
+        c3_out[cx] = oc3;
+      }
+    }
+  }
+
+  /* Dispatch used ONLY by the full-res chroma ladder (aarch64). */
+  static inline void galosh_loess_chroma_3ch_r_full_dispatch(
+      const float *restrict y_guide,
+      const float *restrict c1_in,
+      const float *restrict c2_in,
+      const float *restrict c3_in,
+      float *restrict c1_out,
+      float *restrict c2_out,
+      float *restrict c3_out,
+      const int width, const int height,
+      const float strength_c, const int R, const float BW)
+  {
+    if(galosh_arm_loess_neon_enabled())
+      galosh_loess_chroma_3ch_r_arm_neon(y_guide, c1_in, c2_in, c3_in,
+                                         c1_out, c2_out, c3_out,
+                                         width, height, strength_c, R, BW);
+    else
+      galosh_loess_chroma_3ch_r(y_guide, c1_in, c2_in, c3_in,
+                                c1_out, c2_out, c3_out,
+                                width, height, strength_c, R, BW);
+  }
+
+#elif (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)) && \
+    !defined(_MSC_VER) && !defined(GALOSH_NO_LOESS_SIMD) && \
+    (defined(__AVX2__) || (defined(__GNUC__) && !defined(__clang__)))
+  #define GALOSH_HAS_LOESS_SIMD 1
+  #define GALOSH_LOESS_AVX2 1   /* MLV-App: tells the bridge the AVX2 path exists */
+  #include <immintrin.h>
+  #if !defined(_WIN32)
+  #include <dlfcn.h>
+  #endif
+  /* MLV-App: build the AVX2 kernel without requiring -mavx2 for the whole
+   * translation unit, so the rest of GALOSH (and the app) stays runnable on
+   * pre-Haswell CPUs.  Works on every x86 OS (Linux, Windows/MinGW, macOS):
+   * only the libmvec fast path is glibc-specific; elsewhere the kernel uses
+   * the scalar expf fallback.  The entry point is runtime-gated below. */
+  /* MLV-App: compile the AVX2 kernels for Haswell without making the whole
+   * translation unit require AVX2.  Covers every GCC-built x86 target
+   * (Linux, Windows/MinGW).  Clang needs -mavx2 for this block because it
+   * treats the 256-bit vector ABI strictly; with -mavx2 __AVX2__ is set and
+   * the block compiles too (used by the optional macOS-Intel build). */
+  #define GALOSH_AVX2_TARGET __attribute__((target("avx2,fma")))
+
+  typedef float galosh_v8sf __attribute__((vector_size(32)));
+
+  /* glibc libmvec AVX "vector ABI" (values passed in ymm0, result in ymm0).
+   * Resolved at runtime via dlopen/dlsym so the build still links on a libc
+   * without libmvec; the kernel falls back to scalar expf in that case. */
+  typedef galosh_v8sf (*galosh_exp8_fn)(galosh_v8sf);
+  static GALOSH_AVX2_TARGET galosh_exp8_fn galosh_get_exp8(void)
+  {
+#if defined(_WIN32)
+    /* No libmvec; the kernel falls back to scalar expf. */
+    return NULL;
+#else
+    static galosh_exp8_fn fn = NULL;
+    static int tried = 0;
+    if(!tried)
+    {
+      tried = 1;
+      /* glibc only; a miss (e.g. macOS/musl) leaves fn NULL -> scalar expf. */
+      void *h = dlopen("libmvec.so.1", RTLD_LAZY | RTLD_LOCAL);
+      if(h) fn = (galosh_exp8_fn)dlsym(h, "_ZGVdN8v_expf");
+    }
+    return fn;
+#endif
+  }
+
+  static inline GALOSH_AVX2_TARGET galosh_v8sf gv8_set1(float x)
+  { return (galosh_v8sf)_mm256_set1_ps(x); }
+  static inline GALOSH_AVX2_TARGET galosh_v8sf gv8_min(galosh_v8sf a, galosh_v8sf b)
+  { return (galosh_v8sf)_mm256_min_ps((__m256)a, (__m256)b); }
+  static inline GALOSH_AVX2_TARGET galosh_v8sf gv8_max(galosh_v8sf a, galosh_v8sf b)
+  { return (galosh_v8sf)_mm256_max_ps((__m256)a, (__m256)b); }
+
+  /* [opt2] 8-wide LUT lookup for exp(-d^2/(2*BW^2)): two 8-lane gathers
+   * (t[i], t[i+1]) + linear interpolation.  Replaces libmvec _ZGVdN8v_expf.
+   * Table init is done once by the caller before the OpenMP region. */
+  static inline GALOSH_AVX2_TARGET galosh_v8sf gv8_bilat_exp_lut(galosh_v8sf d,
+                                              galosh_v8sf sigma_inv,
+                                              galosh_v8sf scale_v)
+  {
+    const __m256 signmask = _mm256_set1_ps(-0.0f);
+    const __m256 absw = _mm256_andnot_ps(signmask, (__m256)d);
+    const __m256 xs = _mm256_mul_ps(_mm256_mul_ps(absw, (__m256)sigma_inv),
+                                    (__m256)scale_v);
+    const __m256i top = _mm256_set1_epi32(GALOSH_EXP_LUT_N - 2);
+    const __m256i idx = _mm256_min_epi32(_mm256_cvttps_epi32(xs), top);
+    const __m256 t0 = _mm256_i32gather_ps(galosh_bilat_exp_lut, idx, 4);
+    const __m256 t1 = _mm256_i32gather_ps(galosh_bilat_exp_lut + 1, idx, 4);
+    const __m256 f  = _mm256_sub_ps(xs, _mm256_cvtepi32_ps(idx));
+    const __m256 w  = _mm256_add_ps(t0, _mm256_mul_ps(f, _mm256_sub_ps(t1, t0)));
+    const __m256 valid = _mm256_cmp_ps(xs, _mm256_set1_ps((float)(GALOSH_EXP_LUT_N - 2)),
+                                       _CMP_LT_OS);
+    return (galosh_v8sf)_mm256_and_ps(w, valid);
+  }
+
+  static inline GALOSH_AVX2_TARGET int galosh_full_loess_vlut_enabled(void)
+  {
+    static int cached = -1;
+    if(cached < 0)
+    {
+      const char *e = getenv("GALOSH_FULL_LOESS_VLUT");
+      cached = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return cached;
+  }
+
+  static inline GALOSH_AVX2_TARGET int galosh_full_loess_simd_enabled(void)
+  {
+    static int cached = -1;
+    if(cached < 0)
+    {
+      const char *e = getenv("GALOSH_FULL_LOESS_SIMD");
+      int want = (e && e[0] && e[0] != '0') ? 1 : 0;
+#if defined(__GNUC__)
+      /* Never enter the AVX2 kernel unless the CPU supports it. */
+      if(want && !__builtin_cpu_supports("avx2")) want = 0;
+#endif
+      cached = want;
+    }
+    return cached;
+  }
+
+  static GALOSH_AVX2_TARGET void galosh_loess_chroma_3ch_r_simd(
+      const float *restrict y_guide,
+      const float *restrict c1_in,
+      const float *restrict c2_in,
+      const float *restrict c3_in,
+      float *restrict c1_out,
+      float *restrict c2_out,
+      float *restrict c3_out,
+      const int width, const int height,
+      const float strength_c, const int R, const float BW,
+      const int use_vlut)
+  {
+    const float eps_gat = strength_c * strength_c * GALOSH_LOESS_TAU_SQ_INV;
+    const float inv_2sigma_sq = 1.0f / (2.0f * BW * BW);
+    if(use_vlut) galosh_bilat_exp_lut_init();
+
+    const int x0_int = (R < width)  ? R          : width;
+    const int x1_int = (width  > R) ? width - R  : 0;
+    const int y0_int = (R < height) ? R          : height;
+    const int y1_int = (height > R) ? height - R : 0;
+    const int xvec_end = x0_int + 8 * ((x1_int - x0_int) / 8);
+
+    const galosh_exp8_fn vexp = galosh_get_exp8();
+    const galosh_v8sf vzero   = gv8_set1(0.f);
+    const galosh_v8sf vneg1   = gv8_set1(-1.f);
+    const galosh_v8sf veps    = gv8_set1(eps_gat);
+    const galosh_v8sf vinv2s  = gv8_set1(inv_2sigma_sq);
+    const galosh_v8sf vsigma_inv = gv8_set1(1.0f / BW);
+    const galosh_v8sf vscale  = gv8_set1((float)GALOSH_EXP_LUT_SCALE);
+    const galosh_v8sf vone    = gv8_set1(1.f);
+    const galosh_v8sf vwfloor = gv8_set1(1e-10f);
+    const galosh_v8sf vdfloor = gv8_set1(1e-6f);
+
+    DT_OMP_FOR()
+    for(int y = 0; y < height; y++)
+    {
+      const int y_interior = (y >= y0_int && y < y1_int);
+
+      /* ---- 8 adjacent interior output pixels per tap ---- */
+      if(y_interior && xvec_end > x0_int)
+      {
+        for(int x = x0_int; x < xvec_end; x += 8)
+        {
+          const size_t cx = (size_t)y * width + x;
+          const galosh_v8sf Yc = (galosh_v8sf)_mm256_loadu_ps(y_guide + cx);
+
+          galosh_v8sf sW = vzero, sY = vzero, sYY = vzero;
+          galosh_v8sf sC1 = vzero, sC2 = vzero, sC3 = vzero;
+          galosh_v8sf sYC1 = vzero, sYC2 = vzero, sYC3 = vzero;
+#ifdef GALOSH_CHROMA_CLAMP
+          const galosh_v8sf vbig = gv8_set1(1e30f), vnegbig = gv8_set1(-1e30f);
+          galosh_v8sf lo1 = vbig, lo2 = vbig, lo3 = vbig;
+          galosh_v8sf hi1 = vnegbig, hi2 = vnegbig, hi3 = vnegbig;
+#endif
+
+          for(int dy = -R; dy <= R; dy++)
+          {
+            const size_t row_off = (size_t)(y + dy) * width;
+            const float *rowY  = y_guide + row_off;
+            const float *rowC1 = c1_in   + row_off;
+            const float *rowC2 = c2_in   + row_off;
+            const float *rowC3 = c3_in   + row_off;
+            for(int dx = -R; dx <= R; dx++)
+            {
+              const galosh_v8sf Yi  = (galosh_v8sf)_mm256_loadu_ps(rowY  + x + dx);
+              const galosh_v8sf C1i = (galosh_v8sf)_mm256_loadu_ps(rowC1 + x + dx);
+              const galosh_v8sf C2i = (galosh_v8sf)_mm256_loadu_ps(rowC2 + x + dx);
+              const galosh_v8sf C3i = (galosh_v8sf)_mm256_loadu_ps(rowC3 + x + dx);
+              const galosh_v8sf dY = Yi - Yc;
+              galosh_v8sf w;
+              if(use_vlut)
+              {
+                /* [opt2] LUT gather + linear interpolation (A/B vs libmvec). */
+                w = gv8_bilat_exp_lut(dY, vsigma_inv, vscale);
+              }
+              else
+              {
+                /* scalar order: expf(((-dY) * dY) * inv_2sigma_sq) */
+                const galosh_v8sf arg = ((dY * vneg1) * dY) * vinv2s;
+                if(vexp) w = vexp(arg);
+                else
+                {
+                  float t[8]; __builtin_memcpy(t, &arg, sizeof t);
+                  for(int i = 0; i < 8; i++) t[i] = expf(t[i]);
+                  __builtin_memcpy(&w, t, sizeof w);
+                }
+              }
+              sW   += w;
+              sY   += w * Yi;
+              sYY  += (w * Yi) * Yi;
+              sC1  += w * C1i;
+              sC2  += w * C2i;
+              sC3  += w * C3i;
+              sYC1 += (w * Yi) * C1i;
+              sYC2 += (w * Yi) * C2i;
+              sYC3 += (w * Yi) * C3i;
+#ifdef GALOSH_CHROMA_CLAMP
+              lo1 = gv8_min(lo1, C1i); hi1 = gv8_max(hi1, C1i);
+              lo2 = gv8_min(lo2, C2i); hi2 = gv8_max(hi2, C2i);
+              lo3 = gv8_min(lo3, C3i); hi3 = gv8_max(hi3, C3i);
+#endif
+            }
+          }
+
+          const galosh_v8sf invW   = vone / gv8_max(sW, vwfloor);
+          const galosh_v8sf meanY  = sY  * invW;
+          const galosh_v8sf meanYY = sYY * invW;
+          const galosh_v8sf meanC1 = sC1 * invW;
+          const galosh_v8sf meanC2 = sC2 * invW;
+          const galosh_v8sf meanC3 = sC3 * invW;
+          const galosh_v8sf meanYC1 = sYC1 * invW;
+          const galosh_v8sf meanYC2 = sYC2 * invW;
+          const galosh_v8sf meanYC3 = sYC3 * invW;
+
+          const galosh_v8sf varY = gv8_max(meanYY - meanY * meanY, vzero);
+          const galosh_v8sf invDenom = vone / gv8_max(varY + veps, vdfloor);
+
+          const galosh_v8sf a1 = (meanYC1 - meanY * meanC1) * invDenom;
+          const galosh_v8sf a2 = (meanYC2 - meanY * meanC2) * invDenom;
+          const galosh_v8sf a3 = (meanYC3 - meanY * meanC3) * invDenom;
+          const galosh_v8sf b1 = meanC1 - a1 * meanY;
+          const galosh_v8sf b2 = meanC2 - a2 * meanY;
+          const galosh_v8sf b3 = meanC3 - a3 * meanY;
+
+          galosh_v8sf oc1 = a1 * Yc + b1;
+          galosh_v8sf oc2 = a2 * Yc + b2;
+          galosh_v8sf oc3 = a3 * Yc + b3;
+#ifdef GALOSH_CHROMA_CLAMP
+          /* window always has >= 1 tap => hi >= lo, matching the scalar guard */
+          oc1 = gv8_min(gv8_max(oc1, lo1), hi1);
+          oc2 = gv8_min(gv8_max(oc2, lo2), hi2);
+          oc3 = gv8_min(gv8_max(oc3, lo3), hi3);
+#endif
+          _mm256_storeu_ps(c1_out + cx, (__m256)oc1);
+          _mm256_storeu_ps(c2_out + cx, (__m256)oc2);
+          _mm256_storeu_ps(c3_out + cx, (__m256)oc3);
+        }
+      }
+
+      /* ---- boundary pixels + interior tail: untouched scalar formulation ---- */
+      for(int x = 0; x < width; x++)
+      {
+        if(y_interior && x >= x0_int && x < xvec_end) continue;
+
+        const size_t cx = (size_t)y * width + x;
+        const float Y_c = y_guide[cx];
+
+        float sumW = 0.f, sumY = 0.f, sumYY = 0.f;
+        float sumC1 = 0.f, sumC2 = 0.f, sumC3 = 0.f;
+        float sumYC1 = 0.f, sumYC2 = 0.f, sumYC3 = 0.f;
+#ifdef GALOSH_CHROMA_CLAMP
+        float lo1= 1e30f, lo2= 1e30f, lo3= 1e30f, hi1=-1e30f, hi2=-1e30f, hi3=-1e30f;
+#endif
+
+        if(y_interior && x >= x0_int && x < x1_int)
+        {
+          for(int dy = -R; dy <= R; dy++)
+          {
+            const size_t row_off = (size_t)(y + dy) * width;
+            const float *rowY  = y_guide + row_off;
+            const float *rowC1 = c1_in   + row_off;
+            const float *rowC2 = c2_in   + row_off;
+            const float *rowC3 = c3_in   + row_off;
+            for(int dx = -R; dx <= R; dx++)
+            {
+              const int xi = x + dx;
+              const float Yi  = rowY [xi];
+              const float C1i = rowC1[xi];
+              const float C2i = rowC2[xi];
+              const float C3i = rowC3[xi];
+              const float dY  = Yi - Y_c;
+              /* [opt2] tail/boundary: same LUT when the vector path is on. */
+              const float w   = use_vlut
+                                ? galosh_bilat_exp_lut_eval(dY, 1.0f / BW)
+                                : expf(-dY * dY * inv_2sigma_sq);
+              sumW   += w;
+              sumY   += w * Yi;
+              sumYY  += w * Yi * Yi;
+              sumC1  += w * C1i;
+              sumC2  += w * C2i;
+              sumC3  += w * C3i;
+              sumYC1 += w * Yi * C1i;
+              sumYC2 += w * Yi * C2i;
+              sumYC3 += w * Yi * C3i;
+#ifdef GALOSH_CHROMA_CLAMP
+              if(1){ if(C1i<lo1)lo1=C1i; if(C1i>hi1)hi1=C1i;
+                            if(C2i<lo2)lo2=C2i; if(C2i>hi2)hi2=C2i;
+                            if(C3i<lo3)lo3=C3i; if(C3i>hi3)hi3=C3i; }
+#endif
+            }
+          }
+        }
+        else
+        {
+          for(int dy = -R; dy <= R; dy++)
+          {
+            const int yi = reflect_idx(y + dy, height);
+            const size_t row_off = (size_t)yi * width;
+            const float *rowY  = y_guide + row_off;
+            const float *rowC1 = c1_in   + row_off;
+            const float *rowC2 = c2_in   + row_off;
+            const float *rowC3 = c3_in   + row_off;
+            for(int dx = -R; dx <= R; dx++)
+            {
+              const int xi = reflect_idx(x + dx, width);
+              const float Yi  = rowY [xi];
+              const float C1i = rowC1[xi];
+              const float C2i = rowC2[xi];
+              const float C3i = rowC3[xi];
+              const float dY  = Yi - Y_c;
+              /* [opt2] tail/boundary: same LUT when the vector path is on. */
+              const float w   = use_vlut
+                                ? galosh_bilat_exp_lut_eval(dY, 1.0f / BW)
+                                : expf(-dY * dY * inv_2sigma_sq);
+              sumW   += w;
+              sumY   += w * Yi;
+              sumYY  += w * Yi * Yi;
+              sumC1  += w * C1i;
+              sumC2  += w * C2i;
+              sumC3  += w * C3i;
+              sumYC1 += w * Yi * C1i;
+              sumYC2 += w * Yi * C2i;
+              sumYC3 += w * Yi * C3i;
+#ifdef GALOSH_CHROMA_CLAMP
+              if(1){ if(C1i<lo1)lo1=C1i; if(C1i>hi1)hi1=C1i;
+                            if(C2i<lo2)lo2=C2i; if(C2i>hi2)hi2=C2i;
+                            if(C3i<lo3)lo3=C3i; if(C3i>hi3)hi3=C3i; }
+#endif
+            }
+          }
+        }
+
+        const float invW   = 1.0f / fmaxf(sumW, 1e-10f);
+        const float meanY  = sumY  * invW;
+        const float meanYY = sumYY * invW;
+        const float meanC1 = sumC1 * invW;
+        const float meanC2 = sumC2 * invW;
+        const float meanC3 = sumC3 * invW;
+        const float meanYC1 = sumYC1 * invW;
+        const float meanYC2 = sumYC2 * invW;
+        const float meanYC3 = sumYC3 * invW;
+
+        const float var_Y   = fmaxf(meanYY - meanY * meanY, 0.0f);
+        const float denom   = fmaxf(var_Y + eps_gat, 1e-6f);
+        const float inv_denom = 1.0f / denom;
+
+        const float a_c1 = (meanYC1 - meanY * meanC1) * inv_denom;
+        const float a_c2 = (meanYC2 - meanY * meanC2) * inv_denom;
+        const float a_c3 = (meanYC3 - meanY * meanC3) * inv_denom;
+        const float b_c1 = meanC1 - a_c1 * meanY;
+        const float b_c2 = meanC2 - a_c2 * meanY;
+        const float b_c3 = meanC3 - a_c3 * meanY;
+
+        float oc1 = a_c1 * Y_c + b_c1;
+        float oc2 = a_c2 * Y_c + b_c2;
+        float oc3 = a_c3 * Y_c + b_c3;
+#ifdef GALOSH_CHROMA_CLAMP
+        if(hi1>=lo1) oc1 = fminf(fmaxf(oc1, lo1), hi1);
+        if(hi2>=lo2) oc2 = fminf(fmaxf(oc2, lo2), hi2);
+        if(hi3>=lo3) oc3 = fminf(fmaxf(oc3, lo3), hi3);
+#endif
+        c1_out[cx] = oc1;
+        c2_out[cx] = oc2;
+        c3_out[cx] = oc3;
+      }
+    }
+  }
+
+  /* Dispatch used ONLY by the full-res chroma ladder. */
+  static inline GALOSH_AVX2_TARGET void galosh_loess_chroma_3ch_r_full_dispatch(
+      const float *restrict y_guide,
+      const float *restrict c1_in,
+      const float *restrict c2_in,
+      const float *restrict c3_in,
+      float *restrict c1_out,
+      float *restrict c2_out,
+      float *restrict c3_out,
+      const int width, const int height,
+      const float strength_c, const int R, const float BW)
+  {
+    if(galosh_full_loess_simd_enabled())
+      galosh_loess_chroma_3ch_r_simd(y_guide, c1_in, c2_in, c3_in,
+                                     c1_out, c2_out, c3_out,
+                                     width, height, strength_c, R, BW,
+                                     galosh_full_loess_vlut_enabled());
+    else
+      galosh_loess_chroma_3ch_r(y_guide, c1_in, c2_in, c3_in,
+                                c1_out, c2_out, c3_out,
+                                width, height, strength_c, R, BW);
+  }
+#else
+  static inline int galosh_full_loess_simd_enabled(void) { return 0; }
+  static inline void galosh_loess_chroma_3ch_r_full_dispatch(
+      const float *restrict y_guide,
+      const float *restrict c1_in,
+      const float *restrict c2_in,
+      const float *restrict c3_in,
+      float *restrict c1_out,
+      float *restrict c2_out,
+      float *restrict c3_out,
+      const int width, const int height,
+      const float strength_c, const int R, const float BW)
+  {
+    galosh_loess_chroma_3ch_r(y_guide, c1_in, c2_in, c3_in,
+                              c1_out, c2_out, c3_out,
+                              width, height, strength_c, R, BW);
+  }
+#endif /* GALOSH_HAS_LOESS_SIMD */
+
+/* =================================================================
  * [LATEST: GALOSH_RAW_H] H-pipeline helpers — stride=1 cycle-spinning
  * forward WHT, CFA sign-flip demodulation/remodulation, 4-block
  * overlap-add inverse.
@@ -3430,6 +4755,99 @@ static void gat_h_forward_wht_stride1(const float *restrict in,
       C1[out_off + c] = (a - b + cc - d) * 0.5f;
       C2[out_off + c] = (a + b - cc - d) * 0.5f;
       C3[out_off + c] = (a - b - cc + d) * 0.5f;
+    }
+  }
+}
+
+/* [LATEST: GALOSH_RAW_J] gat_h_forward_l_only_stride1 — forward 2x2 WHT
+ * at every pixel position, computing ONLY the L plane (not C1/C2/C3).
+ *
+ * Used by GALOSH_RAW_J Phase 3: J's chroma path operates at half-res
+ * (intrinsic CFA chroma Nyquist limit), so the cycle-spun full-res
+ * C planes that gat_h_forward_wht_stride1 would compute are immediately
+ * sub-sampled and discarded.  This L-only variant skips the C compute
+ * entirely (~75% of forward WHT cost saved + 3 × full-res buffers
+ * (= ~150 MB at 16 MP) eliminated) and is mathematically equivalent
+ * to gat_h_forward_wht_stride1's L output.
+ *
+ * The half-res C planes for J are computed separately by extracting
+ * the 2x2 block at every-other-pixel positions of in_gat directly
+ * (a stride=2 forward 2x2 WHT, mathematically identical to the
+ * sub-sample of the would-be full-res C_cs at even (r,c) positions). */
+static void gat_h_forward_l_only_stride1(const float *restrict in,
+                                         float *restrict L,
+                                         const int width, const int height)
+{
+  DT_OMP_FOR()
+  for(int r = 0; r < height; r++)
+  {
+    const int rb = galosh_h_mirror_idx(r + 1, height);
+    const float *row_a = in + (size_t)r  * width;
+    const float *row_b = in + (size_t)rb * width;
+    const size_t out_off = (size_t)r * width;
+    for(int c = 0; c < width; c++)
+    {
+      const int cb = galosh_h_mirror_idx(c + 1, width);
+      const float a  = row_a[c];
+      const float b  = row_b[c];
+      const float cc = row_a[cb];
+      const float d  = row_b[cb];
+      L[out_off + c] = (a + b + cc + d) * 0.5f;
+    }
+  }
+}
+
+/* [LATEST: GALOSH_RAW_J] gat_j_forward_c_halfres — half-res 2x2 forward
+ * WHT extracting ONLY the chroma planes from the full-res GAT-domain
+ * raw, at every-other-pixel (stride=2) positions.
+ *
+ * For RGGB at half-res position (hr, hc), reads in_gat at full-res
+ * positions (2hr, 2hc) [TL=R], (2hr+1, 2hc) [BL=Gb], (2hr, 2hc+1)
+ * [TR=Gr], (2hr+1, 2hc+1) [BR=B] and computes:
+ *   C1[hr,hc] = (R - Gb + Gr - B) / 2
+ *   C2[hr,hc] = (R + Gb - Gr - B) / 2
+ *   C3[hr,hc] = (R - Gb - Gr + B) / 2
+ *
+ * This is mathematically identical to (a) running gat_h_forward_wht_stride1
+ * to get full-res cycle-spun C, then (b) sub-sampling at even positions.
+ * The direct half-res computation is ~4× cheaper and avoids the
+ * intermediate full-res C buffers (~150 MB saved at 16 MP).
+ *
+ * CFA-aligned at every-other-pixel → no sign flips needed (= G's half-res
+ * 2x2 WHT convention).  Boundary pixels skipped if (2hr+1, 2hc+1) would
+ * land outside the input image.
+ *
+ * (日) full-res GAT raw から半解像度 C を直接抽出 (stride=2 forward
+ *   2x2 WHT)。J Phase 3 の full-res C 経由 sub-sample (Phase 4) を
+ *   1 ステップ化。CFA 偶数位置整列なので符号反転不要。 */
+static void gat_j_forward_c_halfres(const float *restrict in,
+                                    float *restrict C1_h,
+                                    float *restrict C2_h,
+                                    float *restrict C3_h,
+                                    const int width, const int height,
+                                    const int halfwidth, const int halfheight)
+{
+  DT_OMP_FOR()
+  for(int hr = 0; hr < halfheight; hr++)
+  {
+    const int fr0 = 2 * hr;
+    const int fr1 = fr0 + 1;
+    if(fr1 >= height) continue;  /* skip last row if odd-sized */
+    const float *row_a = in + (size_t)fr0 * width;
+    const float *row_b = in + (size_t)fr1 * width;
+    const size_t hp_off = (size_t)hr * halfwidth;
+    for(int hc = 0; hc < halfwidth; hc++)
+    {
+      const int fc0 = 2 * hc;
+      const int fc1 = fc0 + 1;
+      if(fc1 >= width) continue;
+      const float a  = row_a[fc0];
+      const float b  = row_b[fc0];
+      const float cc = row_a[fc1];
+      const float d  = row_b[fc1];
+      C1_h[hp_off + hc] = (a - b + cc - d) * 0.5f;
+      C2_h[hp_off + hc] = (a + b - cc - d) * 0.5f;
+      C3_h[hp_off + hc] = (a - b - cc + d) * 0.5f;
     }
   }
 }
@@ -3893,6 +5311,176 @@ static void gat_k16_joint_bilateral_upsample(
 }
 
 /* =================================================================
+ * [opt2] LUT-ized twin of gat_k16_joint_bilateral_upsample.
+ *
+ * The canonical kernel evaluates 25 expf() per output pixel (5x5 window,
+ * one shared bilateral L weight per tap).  This variant replaces only the
+ * weight evaluation with the shared exp(-x^2/2) LUT + linear interpolation
+ * (x = |dL|/BW); jinc kernel weights, accumulation order, sign-preserving
+ * sum floor and anti-ringing hull clamp are byte-for-byte identical to the
+ * canonical path.  Opt-in via GALOSH_FULL_K16_FAST=1 (full-res ladder only).
+ * ================================================================= */
+static void gat_k16_joint_bilateral_upsample_lut(
+    const float *restrict c1_h,
+    const float *restrict c2_h,
+    const float *restrict c3_h,
+    const float *restrict L_pixel,
+    float *restrict c1_full,
+    float *restrict c2_full,
+    float *restrict c3_full,
+    const int halfwidth, const int halfheight,
+    const float BW)
+{
+  galosh_bilat_exp_lut_init();
+
+  const int fw = 2 * halfwidth;
+  const int fh = 2 * halfheight;
+
+  const float subpix[4][2] = {
+      {  0.00f,  0.00f },
+      {  0.00f, +0.50f },
+      { +0.50f,  0.00f },
+      { +0.50f, +0.50f },
+  };
+
+  const int W  = 2;
+  const int kw = 2 * W + 1;
+
+  float jw[4][5][5];
+  unsigned char nearm[4][5][5];
+  const char *_gs = getenv("GSIG");
+  const int   use_gauss = (_gs != NULL);
+  const float gsig = _gs ? (float)atof(_gs) : 0.8f;
+  for(int si = 0; si < 4; si++)
+  {
+    const float oy = subpix[si][0];
+    const float ox = subpix[si][1];
+    for(int dy = -W; dy <= W; dy++)
+    {
+      for(int dx = -W; dx <= W; dx++)
+      {
+        const float ry = (float)dy - oy;
+        const float rx = (float)dx - ox;
+        const float r_half = sqrtf(rx * rx + ry * ry);
+        const float r_full = r_half * 2.0f;
+#ifdef GALOSH_CHROMA_CLAMP
+        float w_val;
+        if(use_gauss) w_val = expf(-r_half * r_half / (2.0f * gsig * gsig));
+        else          w_val = (r_full < 3.0f)
+                            ? galosh_jinc(r_full) * galosh_jinc(r_full / 3.0f) : 0.0f;
+        const int ny = (dy == 0) || (oy > 0.25f && dy == 1);
+        const int nx = (dx == 0) || (ox > 0.25f && dx == 1);
+        nearm[si][dy + W][dx + W] = (ny && nx) ? 1 : 0;
+#else
+        float w_val = 0.0f;
+        if(r_full < 3.0f)
+          w_val = galosh_jinc(r_full) * galosh_jinc(r_full / 3.0f);
+#endif
+        jw[si][dy + W][dx + W] = w_val;
+      }
+    }
+  }
+
+  const float sigma_inv = 1.0f / BW;
+#ifdef GALOSH_CHROMA_CLAMP
+  const int antiring = (getenv("GALOSH_CLAMP_FULLWIN") == NULL);
+#endif
+
+  DT_OMP_FOR()
+  for(int hy = 0; hy < halfheight; hy++)
+  {
+    for(int hx = 0; hx < halfwidth; hx++)
+    {
+      for(int si = 0; si < 4; si++)
+      {
+        const int sub_dy = si / 2;
+        const int sub_dx = si % 2;
+        const int fr = 2 * hy + sub_dy;
+        const int fc = 2 * hx + sub_dx;
+        if(fr >= fh || fc >= fw) continue;
+
+        const float L_c = L_pixel[(size_t)fr * fw + fc];
+
+        float sum_w = 0.0f;
+        float sum_c1 = 0.0f, sum_c2 = 0.0f, sum_c3 = 0.0f;
+#ifdef GALOSH_CHROMA_CLAMP
+        float lo1= 1e30f, lo2= 1e30f, lo3= 1e30f;
+        float hi1=-1e30f, hi2=-1e30f, hi3=-1e30f;
+        float tlo1= 1e30f, tlo2= 1e30f, tlo3= 1e30f;
+        float thi1=-1e30f, thi2=-1e30f, thi3=-1e30f;
+#endif
+
+        for(int dy = -W; dy <= W; dy++)
+        {
+          int hyi = hy + dy;
+          if(hyi < 0)            hyi = 0;
+          if(hyi >= halfheight)  hyi = halfheight - 1;
+          for(int dx = -W; dx <= W; dx++)
+          {
+            int hxi = hx + dx;
+            if(hxi < 0)           hxi = 0;
+            if(hxi >= halfwidth)  hxi = halfwidth - 1;
+
+            const int fri = 2 * hyi;
+            const int fci = 2 * hxi;
+            const int fri_c = (fri < fh) ? fri : fh - 1;
+            const int fci_c = (fci < fw) ? fci : fw - 1;
+            const float L_i = L_pixel[(size_t)fri_c * fw + fci_c];
+
+            const float dL = L_i - L_c;
+            const float w_bilat = galosh_bilat_exp_lut_eval(dL, sigma_inv);
+            const float w = jw[si][dy + W][dx + W] * w_bilat;
+
+            sum_w  += w;
+            const size_t hp = (size_t)hyi * halfwidth + hxi;
+            sum_c1 += w * c1_h[hp];
+            sum_c2 += w * c2_h[hp];
+            sum_c3 += w * c3_h[hp];
+#ifdef GALOSH_CHROMA_CLAMP
+            {
+              const float v1=c1_h[hp], v2=c2_h[hp], v3=c3_h[hp];
+              if(v1<lo1)lo1=v1; if(v1>hi1)hi1=v1;
+              if(v2<lo2)lo2=v2; if(v2>hi2)hi2=v2;
+              if(v3<lo3)lo3=v3; if(v3>hi3)hi3=v3;
+              if(nearm[si][dy + W][dx + W]){
+                if(v1<tlo1)tlo1=v1; if(v1>thi1)thi1=v1;
+                if(v2<tlo2)tlo2=v2; if(v2>thi2)thi2=v2;
+                if(v3<tlo3)tlo3=v3; if(v3>thi3)thi3=v3;
+              }
+            }
+#endif
+          }
+        }
+
+#ifdef GALOSH_CHROMA_CLAMP
+        const float safe_w = (fabsf(sum_w) > 1e-6f) ? sum_w
+                                                    : ((sum_w < 0.0f) ? -1e-6f : 1e-6f);
+#else
+        const float safe_w = (fabsf(sum_w) > 1e-6f) ? sum_w : 1e-6f;
+#endif
+        const float inv_w = 1.0f / safe_w;
+        const size_t fp = (size_t)fr * fw + fc;
+        float oc1 = sum_c1 * inv_w, oc2 = sum_c2 * inv_w, oc3 = sum_c3 * inv_w;
+#ifdef GALOSH_CHROMA_CLAMP
+        if(antiring){
+          if(thi1 >= tlo1){ oc1 = fminf(fmaxf(oc1, tlo1), thi1); }
+          if(thi2 >= tlo2){ oc2 = fminf(fmaxf(oc2, tlo2), thi2); }
+          if(thi3 >= tlo3){ oc3 = fminf(fmaxf(oc3, tlo3), thi3); }
+        } else {
+          if(hi1 >= lo1){ oc1 = fminf(fmaxf(oc1, lo1), hi1); }
+          if(hi2 >= lo2){ oc2 = fminf(fmaxf(oc2, lo2), hi2); }
+          if(hi3 >= lo3){ oc3 = fminf(fmaxf(oc3, lo3), hi3); }
+        }
+#endif
+        c1_full[fp] = oc1;
+        c2_full[fp] = oc2;
+        c3_full[fp] = oc3;
+      }
+    }
+  }
+}
+
+/* =================================================================
  * [LATEST: GALOSH_RAW_I] I-pipeline helper — L-only overlap-add average.
  *
  * GALOSH_RAW_I is a hybrid pipeline that takes "L from RAW_H, C from
@@ -3927,6 +5515,63 @@ static void gat_k16_joint_bilateral_upsample(
  *   だけ。L はその逆で、4ch 全てが luma に寄与 → full-res cycle-spinning
  *   の恩恵を享受できる。
  * ================================================================= */
+
+/* [LATEST: GALOSH_RAW_I] gat_i_lpixel_overlap_avg — derive per-pixel L
+ * from cycle-spun L plane via 2x2 overlap average.
+ *
+ * Cycle-spun L_cs[r,c] = ((a+b+c+d)/2) where (a,b,c,d) are the 2x2 block
+ * pixels with TL at (r,c).  L_cs represents the "block luma at half-pixel
+ * shifted center (r+0.5, c+0.5)".  To get a pixel-centered luma
+ * estimate at (fr,fc), average the 4 cycle-shifted blocks containing
+ * (fr,fc) (TL@(fr,fc), BL@(fr-1,fc), TR@(fr,fc-1), BR@(fr-1,fc-1)).
+ * The 4-block average covers a 3x3 weighted area centered on (fr,fc)
+ * with weights (1,2,1; 2,4,2; 1,2,1)/16 — = the L kernel obtained from
+ * 2x2 block overlap, mathematically equivalent to a separable [1,2,1]/4
+ * box-tent self-convolution.
+ *
+ * Boundary: top-left corner has only TL (1 contribution); top edge has
+ * TL+TR (2); left edge has TL+BL (2); interior has all 4.
+ *
+ * (日) cycle-spun L から per-pixel L 推定。L_cs[r,c] は半画素ずれた
+ *   block 中心の L なので、(fr,fc) に整合する 4 つの cycle-shifted
+ *   block の平均を取ると 3x3 重み付き平均 (1,2,1;2,4,2;1,2,1)/16 に
+ *   相当 → 半画素ずれが消えて pixel-centered になる。
+ *
+ * G's K14 box reconstruct uses 4-tap box on half-res L+C and produces
+ * 2x2 stair on diagonals.  This helper uses 4-tap box on FULL-RES
+ * cycle-spun L (different grid!) and produces no stair because the
+ * input grid is already at full resolution. */
+static void gat_i_lpixel_overlap_avg(const float *restrict L_cs,
+                                     float *restrict L_pixel,
+                                     const int width, const int height)
+{
+  DT_OMP_FOR()
+  for(int fr = 0; fr < height; fr++)
+  {
+    for(int fc = 0; fc < width; fc++)
+    {
+      const size_t p_tl = (size_t)fr * width + fc;
+      float sum = L_cs[p_tl];
+      int count = 1;
+      if(fr > 0)
+      {
+        sum += L_cs[(size_t)(fr - 1) * width + fc];
+        count++;
+      }
+      if(fc > 0)
+      {
+        sum += L_cs[(size_t)fr * width + (fc - 1)];
+        count++;
+      }
+      if(fr > 0 && fc > 0)
+      {
+        sum += L_cs[(size_t)(fr - 1) * width + (fc - 1)];
+        count++;
+      }
+      L_pixel[p_tl] = sum / (float)count;
+    }
+  }
+}
 
 /* =================================================================
  * [DEPRECATED: GALOSH_RAW_N] N pipeline helpers — Laplacian pyramid
