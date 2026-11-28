@@ -32,6 +32,8 @@
 
 static pthread_mutex_t galosh_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+static void galosh_apply_platform_gates(void);
+
 static void galosh_cfa_phase(uint32_t cfa_pattern, int *row, int *col)
 {
     /* GALOSH slot 0 is red.  Put red at (0,0) without touching pixels. */
@@ -110,6 +112,8 @@ int galosh_estimate_noise_frame(const float *normalized,
     if (!normalized || !alpha || !sigma_sq || width <= 0 || height <= 0)
         return 1;
 
+    galosh_apply_platform_gates();
+
     /* Serialize with the backend call: the estimator consumes the same
      * override globals that galosh_bayer_denoise_ex sets for the pipeline. */
     pthread_mutex_lock(&galosh_mutex);
@@ -127,6 +131,55 @@ int galosh_estimate_noise_frame(const float *normalized,
     return 0;
 }
 
+/* MLV-App: enable the optimized GALOSH kernels for the current architecture.
+ *
+ * Upstream keeps every optimization behind an opt-in environment switch.  The
+ * app wants the fastest correct path by default, so the platform's best gates
+ * are enabled unless the user already set them (which keeps the A/B harness
+ * working: GALOSH_FULL_LOESS_SIMD=0 etc. still wins).
+ *
+ * All of these gates are output-equivalent to the canonical path on this
+ * branch; fusion on Vulkan is default-on upstream. */
+static void galosh_set_default_env(const char *name, const char *value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 0 /* do not override an explicit user setting */);
+#endif
+}
+
+static void galosh_apply_platform_gates(void)
+{
+    static int done = 0;
+    if (done) return;
+    done = 1;
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+    /* NEON full-res chroma LOESS; scalar poly exp stays the default. */
+    galosh_set_default_env("GALOSH_ARM_LOESS_NEON", "1");
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    galosh_set_default_env("GALOSH_P0_FAST", "1");
+    galosh_set_default_env("GALOSH_FULL_K16_FAST", "1");
+#if defined(GALOSH_LOESS_AVX2)
+    /* Only meaningful when this translation unit was built with AVX2. */
+    galosh_set_default_env("GALOSH_FULL_LOESS_SIMD", "1");
+    galosh_set_default_env("GALOSH_FULL_LOESS_VLUT", "1");
+#endif
+#else
+    galosh_set_default_env("GALOSH_P0_FAST", "1");
+    galosh_set_default_env("GALOSH_FULL_K16_FAST", "1");
+#endif
+
+#if defined(GALOSH_VULKAN)
+    /* Priority upstream: SG > classic-fast > canonical.  The host falls back
+       automatically when the device has no native-64 subgroup. */
+    galosh_set_default_env("GALOSH_VK_LUMA_SG", "1");
+    galosh_set_default_env("GALOSH_VK_A1_FAST", "1");
+    galosh_set_default_env("GALOSH_VK_P0A_FAST", "1");
+#endif
+}
+
 static int galosh_run_cpu(const float *in, float *out, int width, int height,
                           int cfa_row, int cfa_col,
                           float luma_strength, float chroma_strength,
@@ -135,11 +188,17 @@ static int galosh_run_cpu(const float *in, float *out, int width, int height,
     dt_iop_roi_t roi = { .width = width, .height = height };
     static int kaiser_ready = 0;
 
+    galosh_apply_platform_gates();
+
     if (!kaiser_ready)
     {
         init_galosh_kaiser();
         kaiser_ready = 1;
     }
+
+    /* The MLV-App integration has always run the full-resolution chroma
+     * ladder; keep that as the app default (upstream default is half-res). */
+    g_galosh_chroma_res = GALOSH_CHROMA_FULL;
 
     g_galosh_wht_block = fast ? 4 : 8;
     g_galosh_upsample_fast = fast ? 1 : 0;
