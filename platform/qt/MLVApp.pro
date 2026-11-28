@@ -122,8 +122,10 @@ macx{
         QMAKE_CC = /usr/local/opt/llvm/bin/clang
         QMAKE_CXX = /usr/local/opt/llvm/bin/clang++
         QMAKE_LINK = /usr/local/opt/llvm/bin/clang++
-        QMAKE_CFLAGS += -fopenmp -ftree-vectorize
+        QMAKE_CFLAGS += -fopenmp -ftree-vectorize -mavx2 -mfma
         QMAKE_CXXFLAGS += -fopenmp -std=c++15 -ftree-vectorize
+        # GALOSH full-res LOESS: clang needs -mavx2 for the 256-bit vector ABI
+        # (GCC builds get the same kernel via scoped target attributes).
         INCLUDEPATH += -I/usr/local/opt/llvm/include
         LIBS += -L/usr/local/opt/llvm/lib -lomp -lc++ -lc++abi -L/usr/local/opt/openssl/lib -lssl
         QMAKE_MACOSX_DEPLOYMENT_TARGET = 10.8
