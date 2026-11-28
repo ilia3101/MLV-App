@@ -1,8 +1,10 @@
 # GALOSH integration
 
-Vendored from <https://github.com/luxgrain/GALOSH> (Apache-2.0).  The upstream
-CPU FP32 RAW reference (`galosh_cpu.h`, `galosh_raw_cpu.c`) is the canonical
-implementation.
+Vendored from <https://github.com/luxgrain/GALOSH> (Apache-2.0).  The CPU FP32
+RAW core (`galosh_cpu.h`, `galosh_raw_cpu.c`) is vendored from an optimized
+upstream tree that carries the x86 AVX2/LUT and ARM NEON optimizations plus
+the Apple/macOS portability fixes.  The Vulkan host is an optional backend
+derived from the same sources.
 
 The denoiser runs on linear Bayer data in `[0,1]` after MLV raw corrections
 and before white balance/debayer.  `getMlvRawFrameFloat()` has already called
@@ -50,7 +52,9 @@ For Dual ISO clips the estimate decodes the frame before reading the DNG
 black/white levels, so it always sees the same normalized data as the render
 path (the first decode resolves the automatic exposure match).
 
-Estimation runs on the CPU, so the denoiser always consumes the same model.
+Estimation runs on the CPU even when the Vulkan backend is selected, so both
+backends consume exactly the same model.  The Vulkan host skips its own
+alpha/sigma fit when the bridge supplies one.
 
 ## DNG export
 
@@ -76,16 +80,19 @@ chroma ladder operates on the full-res lattice:
 
 The UI maps:
 
-The GPU backend is a global setting (**Edit > GALOSH GPU Acceleration**), not a
-per-clip one: it is on by default in builds with a usable Vulkan device and
-grayed out otherwise.
-
 - Luma `0..800` -> `luma = value/100`; 0 disables GALOSH, 100 = reference l=1.
 - Chroma `0..300` -> `chroma = value/100`; 100 = c=1, 300 = c=3.
 - Chroma preserve `0..100` -> `bw = 1.0 - 0.99*(value/100)`; 1.0 gives maximum
   detail (`chroma-bw=0.01`), 0.0 gives minimum (`chroma-bw=1.0`).
 
-The half-res chroma path and its archived variants have been removed.
+The GPU backend is a global setting (**Edit > GALOSH GPU Acceleration**), not a
+per-clip one: it is on by default in builds with a usable Vulkan device and
+grayed out otherwise.
+
+The CPU and Vulkan implementations use the same ladder and parameters.  The
+bridge always selects the full-resolution ladder in both backends; upstream's
+half-res chroma mode stays available to the reference CLI but is not used by
+the app.
 
 ## 1x3 anamorphic clips
 
@@ -100,12 +107,13 @@ grid:
 - the mosaic is upsampled by 3 along x with a CFA-aware 1D interpolation;
 - only odd factors are accepted, because `parity(3*x) == parity(x)` preserves
   the 2x2 CFA pattern and its phase;
-- the existing CPU backend runs unchanged on the larger grid;
+- the existing CPU/Vulkan backend runs unchanged on the larger grid;
 - the result is sampled back at the original pixel positions.
 
 The noise model is estimated **after** the 3x horizontal Bayer upsample, so it
 matches the grid the denoiser actually processes.  Changing the 1x3 factor
-therefore invalidates and re-estimates the model.
+re-renders but keeps the current model; it is only replaced by **Estimate
+noise** or by loading another clip.
 
 Some Magic Lantern builds occasionally do not write the crop/skipping metadata needed to
 auto-detect 1x3.  In the Qt UI the factor is therefore driven by the manual
@@ -113,34 +121,127 @@ auto-detect 1x3.  In the Qt UI the factor is therefore driven by the manual
 by 3x); `getMlvAspectRatio()` remains a fallback for files that do carry the
 metadata.  The 3x path is slower and is not used for filmstrip thumbnails.
 
+The Vulkan host splits the long luma pass into at least eight queue
+submissions.  The adaptive probe can underestimate the per-row rate on slow
+integrated GPUs, and a single oversized submission trips the GPU watchdog; the
+minimum band count keeps every submission bounded without a resolution-based
+backend switch.  CPU is used only when the Vulkan backend is not compiled in or
+no usable Vulkan device is available; a GPU call that reports an error leaves
+the frame untouched rather than silently switching backends.
+
+## Performance gates
+
+Upstream keeps every optimization behind an opt-in environment switch.  The app
+enables the platform's best set from `galosh_bridge.c`
+(`setenv(..., overwrite=0)`), so an explicit `GALOSH_*` value still wins for
+A/B testing.
+
+| Platform | Default gates |
+|---|---|
+| x86 CPU (GCC: Linux, Windows/MinGW) | `GALOSH_P0_FAST=1`, `GALOSH_FULL_K16_FAST=1`, `GALOSH_FULL_LOESS_SIMD=1`, `GALOSH_FULL_LOESS_VLUT=1` |
+| x86 CPU (clang, macOS Intel) | same; the AVX2 kernel is compiled in with `-mavx2` |
+| ARM64 CPU | `GALOSH_ARM_LOESS_NEON=1` (poly `exp` default) |
+| Vulkan | `GALOSH_VK_LUMA_SG=1`, `GALOSH_VK_LUMA_CLASSIC_FAST=1`, `GALOSH_VK_A1_FAST=1`, `GALOSH_VK_P0A_FAST=1`, `GALOSH_VK_FUSE=0` |
+
+- AVX2 is compiled with per-function `target("avx2,fma")` attributes on GCC
+  and runtime-gated by `__builtin_cpu_supports("avx2")`, so no `-mavx2` is
+  needed and pre-Haswell CPUs fall back to the scalar kernel.  Clang needs
+  `-mavx2` because of the 256-bit vector ABI, which the macOS x86_64 build
+  passes.
+- Vulkan luma priority is native wave64 (`GALOSH_VK_LUMA_SG=1`, requires
+  `subgroupSize == 64`) > `GALOSH_VK_LUMA_CLASSIC_FAST=1` > subgroup-32
+  cooperative > canonical.  The host falls back automatically.
+- Fusion (`GALOSH_VK_FUSE`) is byte-identical to the unfused ladder but
+  measured slower on unified-memory iGPUs, so the app defaults it off; set
+  `GALOSH_VK_FUSE=1` to enable it, `GALOSH_VK_FUSE_WIDEN=0` to force the
+  widening pass.
+- `GALOSH_VK_P0A_FAST` is inert here: the app supplies the noise model, so
+  the host never runs its own block statistics.
+
+Measured on this integration: CPU full-res 1736x1158 at alpha=4.2e-5 goes from
+3.72 s (gates off / previous build) to 0.94 s with all gates, and the output
+matches the previous integration at 126 dB.  Vulkan denoise at 2880x2160
+(luma=chroma=1) goes from 2.66 s to 0.70 s, with pass12 dropping from 1815 ms
+to 161 ms; GPU vs CPU output is 56 dB (86 % pixels identical, 13 % +/-1 LSB).
 
 ## Local changes to upstream sources
 
+Vendored files come from the optimized upstream tree.  The
+integration patches that remain:
+
 - `galosh_raw_cpu.c`: `main()` is wrapped in `#ifndef GALOSH_RAW_NOMAIN`.
-- `galosh_raw_cpu.c`: archived x86 SSE helpers are guarded for non-x86 builds.
-- `galosh_raw_cpu.c`: `galosh_raw_denoise()` accepts a CFA phase so RGGB,
-  GRBG, GBRG and BGGR MLV files are handled without resampling.
-- `galosh_raw_cpu.c`: full-resolution chroma only (stride-1 WHT + fixed
-  R=11/R=22 ladder); the half-res chroma branch and archived variants were
-  removed.
-- `galosh_bridge.c` / `video_mlv.c`: add the single-frame per-clip noise model
-  estimator used by the UI button and by invalidation re-estimation; the bridge
-  and render paths never estimate the model per frame.  For 1x3 clips the model
-  is estimated after the horizontal Bayer upsample.
-- `galosh_bridge.c`: expose the per-clip `chroma_bw` from the UI's inverse
-  "Chroma preserve" slider.
-- `galosh_cpu.h`: allocator stubs use `posix_memalign` / `_aligned_malloc`
-  (MLV-App is built as C99, where `aligned_alloc` is not declared).
-- `galosh_cpu.h`: `_Float16` is optional; MLV-App does not use the FP16-storage
-  oracle.
-- `galosh_cpu.h`: SSE includes are guarded for non-x86 builds.
-- `galosh_cpu.h`: per-call diagnostic prints were removed.
-- `galosh_cpu.h`: `gat_build_inverse_table()` skips the rebuild when the clip
-  model `(alpha, sigma_sq)` is unchanged (the table depends only on those two
-  values; without the guard every denoised frame paid a full rebuild).
-- `galosh_cpu.h`: the inverse-LUT Poisson sum is truncated to
-  `k in [lambda - 10*sqrt(lambda), lambda + 10*sqrt(lambda)]` with the starting
-  log-probability seeded directly via `lgamma` (dropped terms carry weight
-  < 1e-15 each; the old loop started at `k = 0` where `exp(-lambda)` underflows
-  to exactly `0.0` for large lambda).  The outer 4096-entry loop is parallelized
-  with OpenMP.
+- `galosh_raw_cpu.c`: `galosh_raw_denoise()` and `galosh_raw_denoise_smallinput()`
+  accept a CFA phase so RGGB, GRBG, GBRG and BGGR MLV files are handled
+  without resampling.
+- `galosh_raw_cpu.c`: the CLI default remains the canonical half-res chroma
+  mode; the bridge sets `g_galosh_chroma_res = GALOSH_CHROMA_FULL` because the
+  app's contract is the full-resolution ladder.
+- `galosh_cpu.h`: `_Float16` storage is behind `GALOSH_NO_F16_STORAGE`
+  (MinGW/strict C99 lack it); allocator stubs use `posix_memalign` /
+  `_aligned_malloc`.
+- `galosh_cpu.h`: MinGW under strict C99 gets the CRT `_j1` instead of the
+  POSIX `j1` prototype.
+- `galosh_cpu.h`: per-call stderr diagnostics are gated behind `GALOSH_DIAG`
+  so the app's console stays clean.
+- `galosh_cpu.h`: `gat_build_inverse_table()` returns early when the clip
+  model `(alpha, sigma_sq)` is unchanged.  The model is constant per clip, so
+  the table is built once instead of on every frame; upstream's `P0_FAST`
+  gate provides the fast build itself.
+- `galosh_cpu.h`: the AVX2 full-res LOESS block compiles on any x86 GCC via
+  scoped function target attributes plus the runtime AVX2 check; glibc's
+  libmvec vector `expf` is used when available and the scalar fallback
+  otherwise (so Windows/MinGW and macOS get the vectorized tap loop too).
+- `galosh_bridge.c`: platform gate defaults (above), the forced full-res
+  chroma mode, and the env-override policy.
+- `galosh_bridge.c` / `video_mlv.c`: the single-frame per-clip noise-model
+  estimator used by the UI button and by the first enable.  Render, thumbnail
+  and export paths never estimate.  For Dual ISO the estimator decodes the
+  frame before reading the DNG levels, so it sees the same normalization as
+  the render path.
+- `galosh_bridge.c`: expose `chroma_bw` from the UI's inverse "Chroma
+  preserve" slider; estimation always runs on the CPU for both backends.
+- `galosh_vk_host.c` (Vulkan branch): library entry points, shader-directory
+  plumbing, MoltenVK ICD probing, portability enumeration/subset support,
+  graceful failure instead of `exit(1)`, the at-least-8-submission pass12
+  floor, and the bridge-supplied noise model (the host skips its own
+  alpha/sigma fit and dark-Laplacian pass but keeps the per-frame dark
+  threshold).
+- `galosh_vk_host.c` (Vulkan branch): luma SG64 / classic-fast, A1-fast and
+  fuse gates ported from upstream with the same kernel-selection priority.
+- `vulkan/shaders/`: shader set extended with the gate kernels
+  (`o32_pass12_sg64`, `o32_pass12_fast`, the R11 fast tiles, and the fused
+  inverse / box2 / f16den kernels).
+
+## Vulkan backend
+
+The Vulkan host is in `galosh_vk_host.c`, with shader sources and precompiled
+SPIR-V in `vulkan/shaders/`.  The backend is off by default.  Enable it with:
+
+```sh
+qmake CONFIG+=galosh_vulkan path/to/MLVApp.pro
+```
+
+Requirements: Vulkan headers and a loader (`-lvulkan` on Linux, `vulkan-1` on
+Windows, MoltenVK on macOS).  Vulkan headers are not vendored; use the system
+headers or the LunarG SDK (`VULKAN_SDK`).  On macOS, Homebrew provides:
+
+```sh
+brew install molten-vk vulkan-headers vulkan-loader
+export VK_ICD_FILENAMES=/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json
+```
+
+The build copies the `.spv` files to `<build>/galosh_shaders`; on macOS they
+are copied into `MLV App.app/Contents/MacOS/galosh_shaders`.  The host uses the
+subgroup-32 `pass12_sg` kernel when the device advertises
+`VK_EXT_subgroup_size_control`; otherwise it uses the classic pass12 kernel.
+Set `GALOSH_VK_FORCE_CLASSIC=1` to force the classic path for troubleshooting.
+Timestamp profiling runs only with `GALOSH_VERBOSE=1`.
+
+Regenerate SPIR-V with:
+
+```sh
+cd src/processing/galosh/vulkan
+for k in shaders/*.comp; do
+  glslc -O --target-env=vulkan1.2 "$k" -o "${k%.comp}.spv"
+done
+```
