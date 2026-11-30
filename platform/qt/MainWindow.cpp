@@ -610,8 +610,8 @@ void MainWindow::drawFrame( void )
 {
     m_frameStillDrawing = true;
 
-    //enable low level raw fixes (if wanted)
-    if( ui->checkBoxRawFixEnable->isChecked() ) m_pMlvObject->llrawproc->fix_raw = 1;
+    //Raw corrections follow the checkbox explicitly (GALOSH is gated on it)
+    m_pMlvObject->llrawproc->fix_raw = ui->checkBoxRawFixEnable->isChecked() ? 1 : 0;
 
     //Get frame from library
     if( ui->actionPlay->isChecked() && ui->actionDropFrameMode->isChecked() )
@@ -1867,8 +1867,8 @@ void MainWindow::startExportPipe(QString fileName)
     llrpResetBpmStatus(m_pMlvObject);
     llrpComputeStripesOn(m_pMlvObject);
     m_pMlvObject->current_cached_frame_active = 0;
-    //enable low level raw fixes (if wanted)
-    if( ui->checkBoxRawFixEnable->isChecked() ) m_pMlvObject->llrawproc->fix_raw = 1;
+    //Raw corrections follow the checkbox explicitly (GALOSH is gated on it)
+    m_pMlvObject->llrawproc->fix_raw = ui->checkBoxRawFixEnable->isChecked() ? 1 : 0;
 
     //Audio Export
     QString wavFileName = QString( "%1.wav" ).arg( fileName.left( fileName.lastIndexOf( "." ) ) );
@@ -2892,8 +2892,8 @@ void MainWindow::startExportCdng(QString fileName)
     llrpResetBpmStatus(m_pMlvObject);
     llrpComputeStripesOn(m_pMlvObject);
     m_pMlvObject->current_cached_frame_active = 0;
-    //enable low level raw fixes (if wanted)
-    if( ui->checkBoxRawFixEnable->isChecked() ) m_pMlvObject->llrawproc->fix_raw = 1;
+    //Raw corrections follow the checkbox explicitly (GALOSH is gated on it)
+    m_pMlvObject->llrawproc->fix_raw = ui->checkBoxRawFixEnable->isChecked() ? 1 : 0;
 
     //Create folders and build name schemes
     QString pathName = QFileInfo( fileName ).path();
@@ -3075,6 +3075,24 @@ void MainWindow::startExportCdng(QString fileName)
         ? ((pixels * 48) / (1024 * 1024) + 16)
         : ((pixels * 6) / (1024 * 1024) + 8);
 
+    /* GALOSH works on a full float frame plus its own scratch buffers, and its
+     * CPU pipeline is OpenMP-parallel across all cores while the bridge holds a
+     * single mutex.  Account for that memory and keep only a couple of frames
+     * in flight so parallel DNG export cannot exhaust RAM. */
+    const bool galoshActive = m_pProcessingObject
+        && m_pProcessingObject->galoshLuma > 0
+        && m_pProcessingObject->galoshNoiseValid
+        && m_pMlvObject->llrawproc->fix_raw;
+    const bool galoshCpu = galoshActive
+        && !( m_pProcessingObject->galoshBackend == GALOSH_BACKEND_GPU
+           && galosh_vulkan_available() );
+    if( galoshActive )
+    {
+        frameMemMB += galoshCpu
+            ? ((pixels * 64) / (1024 * 1024) + 32)   /* float frame + pipeline */
+            : ((pixels * 8) / (1024 * 1024) + 8);    /* GPU: host staging only */
+    }
+
     int ramSafeThreads = (int)(exportRamBudgetMB / (frameMemMB > 0 ? frameMemMB : 1));
     int cDngThreads = ramSafeThreads;
     if (cDngThreads > idealThreads) cDngThreads = idealThreads;
@@ -3088,9 +3106,26 @@ void MainWindow::startExportCdng(QString fileName)
         if (cDngThreads > dualIsoCap) cDngThreads = dualIsoCap;
     }
 
+    if( galoshActive )
+    {
+        /* CPU GALOSH parallelizes across every core inside one call, so it gets
+         * a single frame at a time (its inner OpenMP region is enabled below to
+         * use the whole team).  The GPU path can overlap a few frames. */
+        const int galoshCap = galoshCpu ? 1 : 4;
+        if( cDngThreads > galoshCap ) cDngThreads = galoshCap;
+        if( cDngThreads < 1 ) cDngThreads = 1;
+    }
+
     QElapsedTimer uiTimer;
     uiTimer.start();
 
+#ifdef _OPENMP
+    /* GALOSH's own parallel regions are nested inside this export loop.  With
+     * one frame in flight, allow two active levels so the denoise uses the
+     * whole team instead of degenerating to single-threaded. */
+    const int ompLevelsBefore = omp_get_max_active_levels();
+    if( galoshCpu ) omp_set_max_active_levels( 2 );
+#endif
     #pragma omp parallel for schedule(dynamic) num_threads(cDngThreads)
     for( uint32_t frame = start; frame < end; frame++ )
     {
@@ -3156,6 +3191,10 @@ void MainWindow::startExportCdng(QString fileName)
             qApp->processEvents();
         }
     }
+
+#ifdef _OPENMP
+    if( galoshCpu ) omp_set_max_active_levels( ompLevelsBefore );
+#endif
 
     // To make progress update nicely to 100%
     updateProgress();
@@ -3383,8 +3422,8 @@ void MainWindow::startExportAVFoundation(QString fileName)
     llrpResetBpmStatus(m_pMlvObject);
     llrpComputeStripesOn(m_pMlvObject);
     m_pMlvObject->current_cached_frame_active = 0;
-    //enable low level raw fixes (if wanted)
-    if( ui->checkBoxRawFixEnable->isChecked() ) m_pMlvObject->llrawproc->fix_raw = 1;
+    //Raw corrections follow the checkbox explicitly (GALOSH is gated on it)
+    m_pMlvObject->llrawproc->fix_raw = ui->checkBoxRawFixEnable->isChecked() ? 1 : 0;
 
     //StatusDialog
     m_pStatusDialog->ui->progressBar->setMaximum( m_exportQueue.first()->cutOut() - m_exportQueue.first()->cutIn() + 1 );
@@ -5766,8 +5805,17 @@ void MainWindow::addClipToExportQueue(int row, QString fileName)
 //Handles preview pictures - make sure that right clip for row is loaded before!
 void MainWindow::previewPicture( int row )
 {
-    //disable low level raw fixes for preview
-    m_pMlvObject->llrawproc->fix_raw = 0;
+    /* Thumbnails skip the expensive raw corrections, but the flag must be put
+     * back: every other export/render path derives GALOSH's gate from it. */
+    struct FixRawGuard
+    {
+        mlvObject_t *video;
+        int previous;
+        explicit FixRawGuard( mlvObject_t *v )
+            : video( v ), previous( v->llrawproc->fix_raw )
+        { video->llrawproc->fix_raw = 0; }
+        ~FixRawGuard() { video->llrawproc->fix_raw = previous; }
+    } fixRawGuard( m_pMlvObject );
 
     // Get proper image size
     int raw_w = m_pMlvObject->RAWI.xRes;
@@ -6674,25 +6722,43 @@ void MainWindow::updateGaloshUiState( void )
 
     const bool valid = m_pProcessingObject->galoshNoiseValid;
     const bool loaded = ( m_fileLoaded && m_pMlvObject );
-    const bool lumaOn = ui->horizontalSliderGaloshLuma->value() > 0;
+    const bool rawOn = ui->checkBoxRawFixEnable->isChecked();
+    const bool lumaOn = rawOn && ui->horizontalSliderGaloshLuma->value() > 0;
     const bool chromaOn = lumaOn && ui->horizontalSliderGaloshChroma->value() > 0;
 
-    /* Sliders and their value labels stay enabled at all times so values can be
-     * preset and double-click editing keeps working while the control is
-     * inactive; a grayed-out label colour shows what currently takes effect. */
+    /* GALOSH is part of RAW Correction: with raw processing disabled the whole
+     * block is inert and grayed out.  Otherwise sliders and value labels stay
+     * enabled so values can be preset and double-click editing keeps working;
+     * a grayed label shows what currently takes effect. */
     const QString off = QStringLiteral( "color: gray;" );
     const QString on = QString();
+    ui->label_GaloshLumaText->setStyleSheet( rawOn ? on : off );
+    ui->label_GaloshLuma->setStyleSheet( rawOn ? on : off );
     ui->label_GaloshChromaText->setStyleSheet( lumaOn ? on : off );
     ui->label_GaloshChroma->setStyleSheet( lumaOn ? on : off );
     ui->label_GaloshChromaPreserveText->setStyleSheet( chromaOn ? on : off );
     ui->label_GaloshChromaPreserve->setStyleSheet( chromaOn ? on : off );
+    ui->label_GaloshNoiseModelText->setStyleSheet( rawOn ? on : off );
+    ui->line_Galosh->setStyleSheet( rawOn
+        ? QStringLiteral( "background-color: rgb(115, 115, 115);" )
+        : QStringLiteral( "background-color: rgb(70, 70, 70);" ) );
+    ui->line_GaloshNoiseModel->setStyleSheet( rawOn
+        ? QStringLiteral( "background-color: rgb(115, 115, 115);" )
+        : QStringLiteral( "background-color: rgb(70, 70, 70);" ) );
+
+    ui->horizontalSliderGaloshLuma->setEnabled( rawOn );
+    ui->horizontalSliderGaloshChroma->setEnabled( rawOn );
+    ui->horizontalSliderGaloshChromaPreserve->setEnabled( rawOn );
+    ui->checkBoxGaloshFast->setEnabled( rawOn );
 
     /* Alpha/Sigma read "Not estimated" until a model exists. */
-    const QString valueStyle = valid ? QString() : off;
+    const QString valueStyle = ( rawOn && valid ) ? QString() : off;
     ui->label_GaloshAlphaText->setStyleSheet( valueStyle );
     ui->label_GaloshAlpha->setStyleSheet( valueStyle );
     ui->label_GaloshSigmaText->setStyleSheet( valueStyle );
     ui->label_GaloshSigma->setStyleSheet( valueStyle );
+    ui->label_GaloshAlpha->setEnabled( rawOn );
+    ui->label_GaloshSigma->setEnabled( rawOn );
     ui->label_GaloshAlpha->setText( valid
         ? QString::number( m_pProcessingObject->galoshAlpha, 'g', 9 )
         : tr( "Not estimated" ) );
@@ -6700,9 +6766,8 @@ void MainWindow::updateGaloshUiState( void )
         ? QString::number( m_pProcessingObject->galoshSigmaSq, 'g', 9 )
         : tr( "Not estimated" ) );
 
-    ui->pushButtonGaloshNoiseFrame->setEnabled( loaded );
+    ui->pushButtonGaloshNoiseFrame->setEnabled( rawOn && loaded );
 }
-
 void MainWindow::galoshStoreModelInReceipt( ReceiptSettings *receipt )
 {
     if( !receipt ) return;
@@ -6773,6 +6838,7 @@ void MainWindow::galoshMaybeEstimateNoiseModel( ReceiptSettings *receipt )
     if( !m_fileLoaded || !m_pMlvObject || !m_pProcessingObject ) return;
     if( SESSION_CLIP_COUNT <= 0 ) return;
     if( m_setSliders || m_inOpeningProcess ) return;
+    if( !ui->checkBoxRawFixEnable->isChecked() ) return;
     if( m_pProcessingObject->galoshLuma == 0 ) return;
     if( m_pProcessingObject->galoshNoiseValid ) return;
     galoshEstimateNoiseModel( receipt );
@@ -7742,6 +7808,10 @@ void MainWindow::on_actionExport_triggered()
 //Export actual frame as 16bit png
 void MainWindow::on_actionExportCurrentFrame_triggered()
 {
+    /* The dialog renders through the same paths as the main window; make the
+     * raw-correction state explicit (it also gates GALOSH in the DNG writer). */
+    m_pMlvObject->llrawproc->fix_raw = ui->checkBoxRawFixEnable->isChecked() ? 1 : 0;
+
     SingleFrameExportDialog *exportDialog = new SingleFrameExportDialog( this,
                                                                          m_pMlvObject,
                                                                          ACTIVE_RECEIPT->fileName(),
@@ -9909,6 +9979,7 @@ void MainWindow::on_checkBoxRawFixEnable_clicked(bool checked)
     /* Raw fixes change the Bayer data; re-render but keep the clip model. */
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
+    updateGaloshUiState();
 }
 
 //En-/disable all LUT processing
