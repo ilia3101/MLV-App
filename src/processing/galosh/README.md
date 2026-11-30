@@ -12,6 +12,11 @@ and before white balance/debayer.  `getMlvRawFrameFloat()` has already called
 corrections are applied before GALOSH; the bridge always receives a corrected
 Bayer mosaic.
 
+GALOSH is part of RAW Correction: it only runs while **Enable RAW
+Correction** is checked (the receipt's `rawFixesEnabled` flag, mirrored into
+`llrawproc->fix_raw`).  With raw processing disabled the GALOSH controls are
+grayed out and neither preview, DNG export nor thumbnails denoise.
+
 Normalization matches the reference `galosh-dng` tool: the bridge uses the
 native black/white levels of the DNG export (not MLV-App's 0.993 highlight
 bias) and clips the normalized mosaic to `[0,1]` before denoising.  This keeps
@@ -30,6 +35,10 @@ The model is the two-scalar relation `Var(x) = alpha*x + sigma_sq`:
 
 The GAT transform and its inverse LUT are derived from these two values, so
 exposing and editing them is enough to tune the model.
+
+Filmstrip thumbnails never run GALOSH: they are generated from the corrected
+Bayer frame alone, because a thumbnail pass costs a full-resolution denoise per
+clip and Dual ISO thumbnails are produced before the exposure match settles.
 
 The model is never estimated on import, clip open, preview, thumbnail or
 export.  It is estimated from exactly one frame:
@@ -63,6 +72,13 @@ denoises the unpacked 16-bit Bayer buffer right after `applyLLRawProcObject()`,
 before the frame is compressed or packed, using the same clip model as the
 preview.  Non-DNG (rendered) exports go through the normal frame cache and were
 already covered.
+
+Because the CPU pipeline holds a full float frame plus scratch buffers and the
+bridge serializes denoises, the CinemaDNG exporter adds GALOSH's memory to its
+per-frame budget and keeps a single frame in flight with the CPU backend (four
+with Vulkan).  One frame is enough: the CPU pipeline already parallelizes across
+all cores, and the exporter temporarily allows two active OpenMP levels so that
+inner denoise regions are not serialized.
 
 ## Full-resolution chroma
 
