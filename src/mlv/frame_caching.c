@@ -34,6 +34,10 @@ static void apply_galosh_raw_denoise(mlvObject_t * video, float * frame,
 {
     if (!video->processing) return;
 
+    /* GALOSH is part of RAW Correction: it only runs while raw processing is
+     * enabled (the "Enable RAW Correction" switch / receipt flag). */
+    if (!video->llrawproc->fix_raw) return;
+
     /* Luma 0 disables GALOSH.  A missing model means the user has not
      * estimated one yet; never estimate from the render path. */
     if (video->processing->galoshLuma == 0) return;

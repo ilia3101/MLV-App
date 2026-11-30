@@ -993,6 +993,9 @@ static void dng_apply_galosh(mlvObject_t * mlv_data, dngObject_t * dng_data,
     processingObject_t *p = mlv_data->processing;
     if (!p || p->galoshLuma == 0 || !p->galoshNoiseValid)
         return;
+    /* Same contract as the render path: part of RAW Correction. */
+    if (!llrpGetFixRawMode(mlv_data))
+        return;
 
     float black, white;
     getMlvGaloshRawLevels(mlv_data, &black, &white);
