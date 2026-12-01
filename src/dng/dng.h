@@ -57,7 +57,7 @@ int dng_compress_image(uint16_t * output_buffer, uint16_t * input_buffer, size_t
 int dng_decompress_image(uint16_t * output_buffer, uint16_t * input_buffer, size_t input_buffer_size, int width, int height, uint32_t bpp);
 
 /* routines to initialize, save and free DNG exporting struct */
-dngObject_t * initDngObject(mlvObject_t * mlv_data, int raw_state, double fps, int32_t par[4]);
+dngObject_t * initDngObject(mlvObject_t * mlv_data, int raw_state, double fps, double stretch_x, double stretch_y);
 int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_index, char * dng_filename, const char *props_filename);
 void freeDngObject(dngObject_t * dng_data);
 

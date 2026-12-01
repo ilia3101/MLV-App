@@ -16,6 +16,8 @@
 #include <QStandardPaths>
 #include "avir/avirthreadpool.h"
 
+#define APPNAME "MLV App"
+
 //Constructor
 SingleFrameExportDialog::SingleFrameExportDialog(QWidget *parent,
                                                  mlvObject_t *pMlvObject,
@@ -147,83 +149,42 @@ void SingleFrameExportDialog::exportDng()
     //File Dialog
     QString fileName = QFileDialog::getSaveFileName( this, tr("Export..."), saveFileName, "Raw frame as CinemaDNG (*.dng)" );
 
-    //Exit if not an PNG file or aborted
-    if( fileName == QString( "" )
-            || !fileName.endsWith( ".dng", Qt::CaseInsensitive ) ) return;
+    //Exit if not an DNG file or aborted
+    if( fileName == QString( "" ) || !fileName.endsWith( ".dng", Qt::CaseInsensitive ) ) return;
 
     //Save last path for next time
     m_lastPath = QFileInfo( fileName ).absolutePath();
 
-    //Set aspect ratio of the picture
-    int32_t picAR[4] = { 0 };
-    //Set horizontal stretch
-    if( m_stretchX == STRETCH_H_125 )
-    {
-        picAR[0] = 5; picAR[1] = 4;
-    }
-    else if( m_stretchX == STRETCH_H_133 )
-    {
-        picAR[0] = 4; picAR[1] = 3;
-    }
-    else if( m_stretchX == STRETCH_H_150 )
-    {
-        picAR[0] = 3; picAR[1] = 2;
-    }
-    else if( m_stretchX == STRETCH_H_167 )
-    {
-        picAR[0] = 5; picAR[1] = 3;
-    }
-    else if( m_stretchX == STRETCH_H_175 )
-    {
-        picAR[0] = 7; picAR[1] = 4;
-    }
-    else if( m_stretchX == STRETCH_H_180 )
-    {
-        picAR[0] = 9; picAR[1] = 5;
-    }
-    else if( m_stretchX == STRETCH_H_200 )
-    {
-        picAR[0] = 2; picAR[1] = 1;
-    }
-    else
-    {
-        picAR[0] = 1; picAR[1] = 1;
-    }
-    //Set vertical stretch
-    if( m_stretchY == STRETCH_V_167)
-    {
-        picAR[2] = 5; picAR[3] = 3;
-    }
-    else if( m_stretchY == STRETCH_V_300)
-    {
-        picAR[2] = 3; picAR[3] = 1;
-    }
-    else if( m_stretchY == STRETCH_V_033)
-    {
-        picAR[2] = 1; picAR[3] = 1; picAR[0] *= 3; //Upscale only
-    }
-    else
-    {
-        picAR[2] = 1; picAR[3] = 1;
-    }
-
     //Init DNG data struct
-    dngObject_t * cinemaDng = initDngObject( m_pMlvObject, ui->comboBoxCodec->currentIndex(), 1, picAR ); // 2nd param: 0 = uncompresed, 1 = lossless
+    dngObject_t * cinemaDng = initDngObject( m_pMlvObject, ui->comboBoxCodec->currentIndex(), 1, m_stretchX, m_stretchY ); // 2nd param: 0 = uncompresed, 1 = lossless
 
-    //Save cDNG frame
-#ifdef Q_OS_UNIX
-    QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
-    properties_fn.append("/mlv-dng-params.txt");
-    if( saveDngFrame( m_pMlvObject, cinemaDng, m_frameNr, fileName.toUtf8().data(), properties_fn.toUtf8().data() ) )
-#else
-    QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
-    properties_fn.append("/mlv-dng-params.txt");
-    if( saveDngFrame( m_pMlvObject, cinemaDng, m_frameNr, fileName.toLatin1().data(), properties_fn.toLatin1().data() ) )
-#endif
+    if( !cinemaDng )
     {
-        QMessageBox::critical( this, tr( "MLV App - Export file error" ), tr( "Could not save: %1\n" ).arg( fileName ), QMessageBox::Cancel, QMessageBox::Cancel );
+        QMessageBox::critical( this, tr( "%1 – Export Failed" ).arg( APPNAME ), tr( "DNG object initialization failed." ) );
+        return;
     }
 
-    //Free DNG data struct
+    QString properties_fn = QDir( QStandardPaths::writableLocation( QStandardPaths::DocumentsLocation ) ).filePath( "mlv-dng-params.txt" );
+
+    // Process and save cDNG frame
+#ifdef Q_OS_UNIX
+    int error = saveDngFrame( m_pMlvObject, cinemaDng, m_frameNr, fileName.toUtf8().data(), properties_fn.toUtf8().data() );
+#else
+    int error = saveDngFrame( m_pMlvObject, cinemaDng, m_frameNr, fileName.toLatin1().data(), properties_fn.toLatin1().data() );
+#endif
+
+    char errDetailBuf[512] = {0};
+    mlv_get_last_error_copy( errDetailBuf, sizeof(errDetailBuf) );
+
+    if( error || errDetailBuf[0] != '\0' )
+    {
+        QString errDetail = QString::fromUtf8( errDetailBuf );
+        QString errText = errDetail.isEmpty()
+            ? tr( "Could not export: %1" ).arg( fileName )
+            : tr( "Could not export: %1\n\n%2" ).arg( fileName ).arg( errDetail );
+
+        QMessageBox::critical( this, tr( "%1 – Export file error" ).arg( APPNAME ), errText );
+    }
+
     freeDngObject( cinemaDng );
 }

@@ -2939,59 +2939,6 @@ void MainWindow::startExportCdng(QString fileName)
 #endif
     }
 
-    //Set aspect ratio of the picture
-    int32_t picAR[4] = { 0 };
-    //Set horizontal stretch
-    if( m_exportQueue.first()->stretchFactorX() == STRETCH_H_125 )
-    {
-        picAR[0] = 5; picAR[1] = 4;
-    }
-    else if( m_exportQueue.first()->stretchFactorX() == STRETCH_H_133 )
-    {
-        picAR[0] = 4; picAR[1] = 3;
-    }
-    else if( m_exportQueue.first()->stretchFactorX() == STRETCH_H_150 )
-    {
-        picAR[0] = 3; picAR[1] = 2;
-    }
-    else if( m_exportQueue.first()->stretchFactorX() == STRETCH_H_167 )
-    {
-        picAR[0] = 5; picAR[1] = 3;
-    }
-    else if( m_exportQueue.first()->stretchFactorX() == STRETCH_H_175 )
-    {
-        picAR[0] = 7; picAR[1] = 4;
-    }
-    else if( m_exportQueue.first()->stretchFactorX() == STRETCH_H_180 )
-    {
-        picAR[0] = 9; picAR[1] = 5;
-    }
-    else if( m_exportQueue.first()->stretchFactorX() == STRETCH_H_200 )
-    {
-        picAR[0] = 2; picAR[1] = 1;
-    }
-    else
-    {
-        picAR[0] = 1; picAR[1] = 1;
-    }
-    //Set vertical stretch
-    if(m_exportQueue.first()->stretchFactorY() == STRETCH_V_167)
-    {
-        picAR[2] = 5; picAR[3] = 3;
-    }
-    else if(m_exportQueue.first()->stretchFactorY() == STRETCH_V_300)
-    {
-        picAR[2] = 3; picAR[3] = 1;
-    }
-    else if(m_exportQueue.first()->stretchFactorY() == STRETCH_V_033)
-    {
-        picAR[2] = 1; picAR[3] = 1; picAR[0] *= 3; //Upscale only
-    }
-    else
-    {
-        picAR[2] = 1; picAR[3] = 1;
-    }
-
     //Render one single frame for raw correction init
     uint32_t frameSize = getMlvWidth( m_pMlvObject ) * getMlvHeight( m_pMlvObject ) * 3;
     uint16_t* imgBuffer;
@@ -2999,6 +2946,7 @@ void MainWindow::startExportCdng(QString fileName)
     getMlvProcessedFrame16( m_pMlvObject, 0, imgBuffer, QThread::idealThreadCount() );
     free( imgBuffer );
 
+    std::atomic<unsigned int> dngInitError{ 0 };
     std::atomic<unsigned int> exportedFrames{ 0 };
     std::atomic<unsigned int> exportError{ 0 };
     std::atomic<unsigned int> errorFrame{ 0 };
@@ -3057,21 +3005,6 @@ void MainWindow::startExportCdng(QString fileName)
     // No need for shorter interval than 500 ms (m_pStatusDialog still depends on qApp->processEvents())
     progressTimer->start(500);
 
-    /*
-     * Frame cost is mostly uniform, so schedule(static, 1)
-     * could be used to achieve a more even, round-robin
-     * distribution of frames across threads:
-     *
-     * T0 → 0, 4, 8, 12, ...
-     * T1 → 1, 5, 9, 13, ...
-     * T2 → 2, 6, 10, 14, ...
-     * T3 → 3, 7, 11, 15, ...
-     * ...
-     *
-     * However, schedule(dynamic) is used to improve load
-     * balancing in case some frames occasionally take longer
-     * to process or some CPU cores are not fully available.
-     */
     bool dualIsoProcessing = m_pMlvObject->llrawproc->fix_raw && m_pMlvObject->llrawproc->dual_iso > 0;
     int idealThreads = QThread::idealThreadCount();
     if (idealThreads < 1) idealThreads = 4;
@@ -3100,72 +3033,100 @@ void MainWindow::startExportCdng(QString fileName)
     QElapsedTimer uiTimer;
     uiTimer.start();
 
-    #pragma omp parallel for schedule(dynamic) num_threads(cDngThreads)
-    for( uint32_t frame = start; frame < end; frame++ )
+    double stretchX = m_exportQueue.first()->stretchFactorX();
+    double stretchY = m_exportQueue.first()->stretchFactorY();
+
+    QString properties_fn = QDir( QStandardPaths::writableLocation( QStandardPaths::DocumentsLocation ) ).filePath( "mlv-dng-params.txt" );
+
+    #pragma omp parallel num_threads(cDngThreads)
     {
-        if( exportError.load() ||
-            m_exportAbortPressed ||
-            m_pStatusDialog->isPaused() ||
-            m_pExportedFramesArray[frame] )
+        // Init DNG data struct per thread
+        dngObject_t * cinemaDng = initDngObject( m_pMlvObject, m_codecProfile - 6, getFramerate(), stretchX, stretchY );
+
+        if( !cinemaDng ) dngInitError = 1;
+
+        #pragma omp barrier
+
+        if( !dngInitError.load() )
         {
-            continue;
-        }
+            /*
+             * Frame cost is mostly uniform, so schedule(static, 1)
+             * could be used to achieve a more even, round-robin
+             * distribution of frames across threads:
+             *
+             * T0 → 0, 4, 8, 12, ...
+             * T1 → 1, 5, 9, 13, ...
+             * T2 → 2, 6, 10, 14, ...
+             * T3 → 3, 7, 11, 15, ...
+             * ...
+             *
+             * However, schedule(dynamic) is used to improve load
+             * balancing in case some frames occasionally take longer
+             * to process or some CPU cores are not fully available.
+             */
+            #pragma omp for schedule(dynamic)
+            for( uint32_t frame = start; frame < end; frame++ )
+            {
+                if( exportError.load() ||
+                    m_exportAbortPressed ||
+                    m_pStatusDialog->isPaused() ||
+                    m_pExportedFramesArray[frame] )
+                {
+                    continue;
+                }
 
-        //Init DNG data struct
-        dngObject_t * cinemaDng = initDngObject( m_pMlvObject, m_codecProfile - 6, getFramerate(), picAR);
+                QString dngName;
 
-        QString dngName;
-        if( m_codecOption == CODEC_CNDG_DEFAULT ) dngName = dngName.append( "%1_%2.dng" )
-                                                                                .arg( fileName )
-                                                                                .arg( getMlvFrameNumber( m_pMlvObject, frame ), 6, 10, QChar('0') );
-        else dngName = dngName.append( "%1_1_%2-%3-%4_0001_C0000_%5.dng" )
-            .arg( fileName )
-            .arg( getMlvTmYear( m_pMlvObject ), 2, 10, QChar('0') )
-            .arg( getMlvTmMonth( m_pMlvObject ), 2, 10, QChar('0') )
-            .arg( getMlvTmDay( m_pMlvObject ), 2, 10, QChar('0') )
-            .arg( getMlvFrameNumber( m_pMlvObject, frame ), 6, 10, QChar('0') );
+                if( m_codecOption == CODEC_CNDG_DEFAULT )
+                {
+                    dngName = dngName.append( "%1_%2.dng" )
+                        .arg( fileName )
+                        .arg( getMlvFrameNumber( m_pMlvObject, frame ), 6, 10, QChar('0') );
+                }
+                else
+                {
+                    dngName = dngName.append( "%1_1_%2-%3-%4_0001_C0000_%5.dng" )
+                        .arg( fileName )
+                        .arg( getMlvTmYear( m_pMlvObject ), 2, 10, QChar('0') )
+                        .arg( getMlvTmMonth( m_pMlvObject ), 2, 10, QChar('0') )
+                        .arg( getMlvTmDay( m_pMlvObject ), 2, 10, QChar('0') )
+                        .arg( getMlvFrameNumber( m_pMlvObject, frame ), 6, 10, QChar('0') );
+                }
 
-        QString filePathNr = pathName;
-        filePathNr = filePathNr.append( "/" + dngName );
+                QString filePathNr = QDir( pathName ).filePath( dngName );
 
-        //Save cDNG frame
+                // Process and save cDNG frame
 #ifdef Q_OS_UNIX
-        QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
-        properties_fn.append("/mlv-dng-params.txt");
-        int error = saveDngFrame( m_pMlvObject, cinemaDng, frame, filePathNr.toUtf8().data(), properties_fn.toUtf8().data() );
+                int error = saveDngFrame( m_pMlvObject, cinemaDng, frame, filePathNr.toUtf8().data(), properties_fn.toUtf8().data() );
 #else
-        QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
-        properties_fn.append("\\mlv-dng-params.txt");
-        int error = saveDngFrame( m_pMlvObject, cinemaDng, frame, filePathNr.toLatin1().data(), properties_fn.toLatin1().data() );
+                int error = saveDngFrame( m_pMlvObject, cinemaDng, frame, filePathNr.toLatin1().data(), properties_fn.toLatin1().data() );
 #endif
 
-        char errBuf[512] = {0};
-        mlv_get_last_error_copy( errBuf, sizeof(errBuf) );
-        if( error || errBuf[0] != '\0' )
-        {
-            exportError = 1;
-            errorFrame = getMlvFrameNumber( m_pMlvObject, frame );
-        }
-        else
-        {
-            exportedFrames++;
-            m_pExportedFramesArray[frame] = 1;
+                char errBuf[512] = {0};
+                mlv_get_last_error_copy( errBuf, sizeof(errBuf) );
+
+                if( error || errBuf[0] != '\0' )
+                {
+                    exportError = 1;
+                    errorFrame = getMlvFrameNumber( m_pMlvObject, frame );
+                }
+                else
+                {
+                    exportedFrames++;
+                    m_pExportedFramesArray[frame] = 1;
+                }
+
+                // Only the main GUI thread (thread 0) processes Qt events, throttled to 100ms
+                if( omp_get_thread_num() == 0 && uiTimer.elapsed() >= 100 )
+                {
+                    uiTimer.restart();
+                    updateProgress();
+                    qApp->processEvents();
+                }
+            }
         }
 
-        //Free DNG data struct
-        freeDngObject( cinemaDng );
-
-        // Only the main GUI thread (thread 0) processes Qt events, throttled to 100ms
-#ifdef _OPENMP
-        if( omp_get_thread_num() == 0 && uiTimer.elapsed() >= 100 )
-#else
-        if( uiTimer.elapsed() >= 100 )
-#endif
-        {
-            uiTimer.restart();
-            updateProgress();
-            qApp->processEvents();
-        }
+        if( cinemaDng ) freeDngObject( cinemaDng );
     }
 
     // To make progress update nicely to 100%
@@ -3191,6 +3152,11 @@ void MainWindow::startExportCdng(QString fileName)
         exportAbort();
     }
     // Show dialog if error occurred
+    else if( dngInitError.load() )
+    {
+        QMessageBox::critical( this, tr( "%1 – Export Failed" ).arg( APPNAME ), tr( "DNG object initialization failed." ) );
+        exportAbort();
+    }
     else if( exportError.load() )
     {
         // Pause time
