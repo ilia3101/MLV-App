@@ -178,7 +178,7 @@ SOURCES += \
     ../../src/mlv/llrawproc/patternnoise.c \
     ../../src/mlv/llrawproc/chroma_smooth.c \
     ../../src/mlv/llrawproc/hist.c \
-    ../../src/mlv/camid/camera_id.c \   
+    ../../src/mlv/camid/camera_id.c \
     ../../src/mlv/mcraw/mcraw.c \
     ../../src/mlv/mcraw/cJSON.c \
     ../../src/mlv/mcraw/RawData.cpp \
@@ -488,6 +488,8 @@ DISTFILES += \
     darkstyle/darkstyle.qss \
     darkstyle/darkstyleOSX.qss \
     mlvapp.desktop
+
+DEFINES += APPNAME=\\\"MLV\\ App\\\"
 
 #Application version
 VERSION_MAJOR = 1
