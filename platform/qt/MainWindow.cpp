@@ -6868,6 +6868,9 @@ void MainWindow::galoshApplyModelEdit( bool alphaField, double value )
 
     if( m_pMlvObject )
     {
+        /* Same in-flight render race as the luma/chroma sliders: wait for the
+         * render thread before clearing the cache. */
+        while( !m_pRenderThread->isIdle() ) QThread::msleep( 1 );
         resetMlvRenderCache( m_pMlvObject );
         resetMlvCachedFrame( m_pMlvObject );
         m_frameChanged = true;
@@ -6908,6 +6911,12 @@ void MainWindow::galoshSettingsChanged( void )
      * the model itself.  Keep the model and re-render. */
     if( m_pMlvObject && !m_setSliders )
     {
+        /* The render thread publishes the current-frame cache when it
+         * finishes.  A reset issued while a frame is still being rendered is
+         * undone by that publish; GALOSH makes a raw render take seconds, so a
+         * slider drag hits this reliably.  Wait for the render, then
+         * invalidate, like the raw black/white sliders do. */
+        while( !m_pRenderThread->isIdle() ) QThread::msleep( 1 );
         resetMlvRenderCache( m_pMlvObject );
         resetMlvCachedFrame( m_pMlvObject );
     }
@@ -11090,7 +11099,9 @@ void MainWindow::on_comboBoxVStretch_currentIndexChanged(int index)
         if( m_pMlvObject && !m_setSliders && !m_inOpeningProcess )
         {
             /* Changing the factor changes the grid GALOSH runs on; re-render,
-             * but keep the clip model (it is only replaced by an estimate). */
+             * but keep the clip model (it is only replaced by an estimate).
+             * Wait for any in-flight render before clearing the cache. */
+            while( !m_pRenderThread->isIdle() ) QThread::msleep( 1 );
             resetMlvRenderCache( m_pMlvObject );
             resetMlvCachedFrame( m_pMlvObject );
         }
