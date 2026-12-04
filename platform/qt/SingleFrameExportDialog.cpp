@@ -16,8 +16,6 @@
 #include <QStandardPaths>
 #include "avir/avirthreadpool.h"
 
-#define APPNAME "MLV App"
-
 //Constructor
 SingleFrameExportDialog::SingleFrameExportDialog(QWidget *parent,
                                                  mlvObject_t *pMlvObject,

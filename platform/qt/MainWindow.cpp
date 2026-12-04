@@ -83,7 +83,6 @@ extern const char* camidGetCameraName(uint32_t cameraModel, int camname_type);
 }
 #endif
 
-#define APPNAME "MLV App"
 #define VERSION QString("%1.%2").arg(VERSION_MAJOR).arg(VERSION_MINOR)
 #define GITVERSION QString("QTv%1.%2").arg(VERSION_MAJOR).arg(VERSION_MINOR)
 
@@ -3045,8 +3044,10 @@ void MainWindow::startExportCdng(QString fileName)
 
         if( !cinemaDng ) dngInitError = 1;
 
+        // Wait until all threads have completed initialization
         #pragma omp barrier
 
+        // Proceed only if initialization was successful for all threads
         if( !dngInitError.load() )
         {
             /*
