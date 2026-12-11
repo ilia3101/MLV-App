@@ -31,6 +31,7 @@
 #include "dng_tag_types.h"
 #include "dng_tag_values.h"
 #include "../mlv/camid/camera_id.h"
+#include "StretchFactors.h"
 
 #include "../mlv/liblj92/lj92.h"
 #include "../mlv/llrawproc/llrawproc.h"
@@ -132,15 +133,15 @@ static inline void temperature_to_RGB(double T, double RGB[3])
         xD = -2.0064e9 / (T * T * T) + 1.9018e6 / (T * T) + 0.24748e3 / T + 0.237040;
     }
     yD = -3 * xD * xD + 2.87 * xD - 0.275;
-    
+
     // Fit for Blackbody using CIE standard observer function at 2 degrees
     //xD = -1.8596e9/(T*T*T) + 1.37686e6/(T*T) + 0.360496e3/T + 0.232632;
     //yD = -2.6046*xD*xD + 2.6106*xD - 0.239156;
-    
+
     // Fit for Blackbody using CIE standard observer function at 10 degrees
     //xD = -1.98883e9/(T*T*T) + 1.45155e6/(T*T) + 0.364774e3/T + 0.231136;
     //yD = -2.35563*xD*xD + 2.39688*xD - 0.196035;
-    
+
     X = xD / yD;
     Y = 1;
     Z = (1 - xD - yD) / yD;
@@ -156,7 +157,7 @@ static inline void pseudoinverse (double (*in)[3], double (*out)[3], int size)
 {
     double work[3][6], num;
     int i, j, k;
-    
+
     for (i=0; i < 3; i++) {
         for (j=0; j < 6; j++)
             work[i][j] = j == i+3;
@@ -185,12 +186,12 @@ static inline void cam_xyz_coeff (double cam_xyz[4][3], float pre_mul[4], float 
 {
     double cam_rgb[4][3], inverse[4][3], num;
     int i, j, k;
-    
+
     for (i=0; i < COLORS; i++)                /* Multiply out XYZ colorspace */
         for (j=0; j < 3; j++)
             for (cam_rgb[i][j] = k=0; k < 3; k++)
                 cam_rgb[i][j] += cam_xyz[i][k] * xyz_rgb[k][j];
-    
+
     for (i=0; i < COLORS; i++) {                /* Normalize cam_rgb so that */
         for (num=j=0; j < 3; j++)                /* cam_rgb * (1,1,1) is (1,1,1,1) */
             num += cam_rgb[i][j];
@@ -219,24 +220,24 @@ static void kelvin_green_to_multipliers(double temperature, double green, double
     {
         cam_xyz[i/3][i%3] = (double)color_matrix[i*2] / (double)color_matrix[i*2 + 1];
     }
-    
+
     for (i = 9; i < 12; i++)
     {
         cam_xyz[i/3][i%3] = 0;
     }
-    
+
     cam_xyz_coeff (cam_xyz, pre_mul, rgb_cam);
-    
+
     for (i = 0; i < 4; i++) for (j = 0; j < 3; j++)
     {
         rgb_cam_transpose[i][j] = rgb_cam[j][i];
     }
-    
+
     pseudoinverse(rgb_cam_transpose, cam_rgb, 3);
-    
+
     temperature_to_RGB(temperature, rgbWB);
     rgbWB[1] = rgbWB[1] / green;
-    
+
     for (c = 0; c < 3; c++)
     {
         double chanMulInv = 0;
@@ -244,7 +245,7 @@ static void kelvin_green_to_multipliers(double temperature, double green, double
             chanMulInv += 1 / pre_mul[c] * cam_rgb[c][cc] * rgbWB[cc];
         chanMulArray[c] = 1 / chanMulInv;
     }
-    
+
     /* normalize green multiplier */
     chanMulArray[0] /= chanMulArray[1];
     chanMulArray[2] /= chanMulArray[1];
@@ -263,7 +264,7 @@ static void get_white_balance(mlv_wbal_hdr_t wbal_hdr, int32_t *wbal, uint32_t c
     {
         double kelvin = 5500;
         double green = 1.0;
-        
+
         //TODO: G/M shift, not sure how this relates to "green" parameter
         if(wbal_hdr.wb_mode == WB_AUTO || wbal_hdr.wb_mode == WB_KELVIN)
         {
@@ -371,24 +372,24 @@ static uint32_t add_timecode(double framerate, int frame, uint8_t * buffer, uint
     uint32_t result = *data_offset;
     memset(buffer + *data_offset, 0, 8);
     int hours, minutes, seconds, frames;
-    
+
     /*
     //use drop frame if the framerate is close to 30 / 1.001
     int drop_frame = round((1.0 - framerate / ceil(framerate)) * 1000) == 1 && ceil(framerate) == 30;
-    
+
     if (drop_frame)
     {
         int d = frame / 17982;
         int m = frame % 17982;
         int f = frame + 18 * d + 2 * (MAX(0, m - 2) / 1798);
-        
+
         hours = ((f / 30) / 60) / 60;
         minutes = ((f / 30) / 60) % 60;
         seconds = (f / 30) % 60;
         frames = f % 30;
     }
     */
-    
+
     //round the framerate to the next largest integral framerate
     //tc will not match real world time if framerate is not an integer
     double time = framerate == 0 ? 0 : frame / (framerate > 1 ? round(framerate) : framerate);
@@ -396,13 +397,13 @@ static uint32_t add_timecode(double framerate, int frame, uint8_t * buffer, uint
     minutes = ((int)floor(time / 60)) % 60;
     seconds = ((int)floor(time)) % 60;
     frames = framerate > 1 ? (frame % ((int)round(framerate))) : 0;
-    
+
     buffer[*data_offset] = to_tc_byte(frames) & 0x3F;
     //if(drop_frame) buffer[*data_offset] = buffer[*data_offset] | (1 << 7); //set the drop frame bit
     buffer[*data_offset + 1] = to_tc_byte(seconds) & 0x7F;
     buffer[*data_offset + 2] = to_tc_byte(minutes) & 0x7F;
     buffer[*data_offset + 3] = to_tc_byte(hours) & 0x3F;
-    
+
     *data_offset += 8;
     return result;
 }
@@ -511,7 +512,7 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
         memset(header, 0 , HEADER_SIZE);
         memcpy(header + position, tiff_header, sizeof(tiff_header));
         position += sizeof(tiff_header);
-        
+
         uint32_t exif_ifd_offset = (uint32_t)(position + sizeof(uint16_t) + IFD0_COUNT * sizeof(struct directory_entry) + sizeof(uint32_t));
         uint32_t data_offset = exif_ifd_offset + sizeof(uint16_t) + EXIF_IFD_COUNT * sizeof(struct directory_entry) + sizeof(uint32_t);
 
@@ -553,7 +554,7 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
         /* 'Camera Serial Number' Tag */
         char serial[33] = { 0 };
         memcpy(serial, mlv_data->IDNT.cameraSerial, 32);
-        
+
         /* 'Unique Camera Model' Tag */
         char * unique_model = camid->cameraName[UNIQ];
 
@@ -642,7 +643,7 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
             mlv_data->RAWI.raw_info.active_area.x2 = mlv_data->RAWI.xRes;
             mlv_data->RAWI.raw_info.active_area.y2 = mlv_data->RAWI.yRes;
         }
-        
+
         /* FPS stuff*/
         int32_t frame_rate[2] = {mlv_data->MLVI.sourceFpsNom, mlv_data->MLVI.sourceFpsDenom};
         if(dng_data->fps_float > 0)
@@ -651,7 +652,7 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
             frame_rate[1] = 1000;
         }
         double frame_rate_f = frame_rate[1] == 0 ? 0 : (double)frame_rate[0] / (double)frame_rate[1];
-        
+
         /* Date */
         char datetime[255];
 
@@ -666,7 +667,7 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
         /* Time code stuff */
         //number of frames since midnight
         int tc_frame = (int)mlv_data->video_index[frame_index].frame_number;// + (uint64_t)((mlv_data->RTCI.tm_hour * 3600 + mlv_data->RTCI.tm_min * 60 + mlv_data->RTCI.tm_sec) * mlv_data->MLVI.sourceFpsNom) / (uint64_t)mlv_data->MLVI.sourceFpsDenom;
-        
+
         /* White balance stuff */
         int32_t wbal[6];
         get_white_balance(mlv_data->WBAL, wbal, mlv_data->IDNT.cameraModel);
@@ -732,7 +733,7 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
             {tcReelName,                    ttAscii,    STRING_ENTRY(reel_name, header, &data_offset)},
             {tcBaselineExposureOffset,      ttSRational,RATIONAL_ENTRY2(0, 1, header, &data_offset)},
         };
-        
+
         struct directory_entry EXIF_IFD[EXIF_IFD_COUNT] =
         {
             {tcExposureTime,                ttRational, RATIONAL_ENTRY2((int32_t)mlv_data->EXPO.shutterValue/1000, 1000, header, &data_offset)},
@@ -747,14 +748,14 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
             {tcFocalPlaneResolutionUnitExif,ttShort,    1,      camid->focal_unit}, //inches
             {tcLensModelExif,               ttAscii,    STRING_ENTRY((char*)mlv_data->LENS.lensName, header, &data_offset)},
         };
-        
+
         /* update the StripOffsets to the correct location
            the image data starts where our extra data ends */
         IFD0[9].value = data_offset;
 
         add_ifd(IFD0, header, &position, IFD0_COUNT, 0);
         add_ifd(EXIF_IFD, header, &position, EXIF_IFD_COUNT, 0);
-        
+
         /* set real header size */
         dng_data->header_size = data_offset;
 
@@ -801,7 +802,7 @@ void dng_unpack_image_bits(uint16_t * output_buffer, uint16_t * input_buffer, in
    input_buffer - a buffer containing the unpacked imaged data
    width - image width
    height - image height
-   bpp - raw data bits per pixel 
+   bpp - raw data bits per pixel
 */
 void dng_pack_image_bits(uint16_t * output_buffer, uint16_t * input_buffer, int width, int height, uint32_t bpp, int big_endian)
 {
@@ -1198,12 +1199,61 @@ static int dng_get_frame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_
 }
 
 /* init DNG data struct */
-dngObject_t * initDngObject(mlvObject_t * mlv_data, int raw_state, double fps, int32_t par[4])
+dngObject_t * initDngObject(mlvObject_t * mlv_data, int raw_state, double fps, double stretch_x, double stretch_y)
 {
+    if (!mlv_data) return NULL;
+
     dngObject_t * dng_data = calloc(1, sizeof(dngObject_t));
 
+    if (!dng_data) return NULL;
+
+    dng_data->par[0] = 1; dng_data->par[1] = 1; dng_data->par[2] = 1; dng_data->par[3] = 1;
+
+    // Set horizontal stretch
+    if (stretch_x == STRETCH_H_125)
+    {
+        dng_data->par[0] = 5; dng_data->par[1] = 4;
+    }
+    else if (stretch_x == STRETCH_H_133)
+    {
+        dng_data->par[0] = 4; dng_data->par[1] = 3;
+    }
+    else if (stretch_x == STRETCH_H_150)
+    {
+        dng_data->par[0] = 3; dng_data->par[1] = 2;
+    }
+    else if (stretch_x == STRETCH_H_167)
+    {
+        dng_data->par[0] = 5; dng_data->par[1] = 3;
+    }
+    else if (stretch_x == STRETCH_H_175)
+    {
+        dng_data->par[0] = 7; dng_data->par[1] = 4;
+    }
+    else if (stretch_x == STRETCH_H_180)
+    {
+        dng_data->par[0] = 9; dng_data->par[1] = 5;
+    }
+    else if (stretch_x == STRETCH_H_200)
+    {
+        dng_data->par[0] = 2; dng_data->par[1] = 1;
+    }
+
+    // Set vertical stretch
+    if (stretch_y == STRETCH_V_167)
+    {
+        dng_data->par[2] = 5; dng_data->par[3] = 3;
+    }
+    else if (stretch_y == STRETCH_V_300)
+    {
+        dng_data->par[2] = 3; dng_data->par[3] = 1;
+    }
+    else if (stretch_y == STRETCH_V_033)
+    {
+        dng_data->par[2] = 1; dng_data->par[3] = 1; dng_data->par[0] *= 3; //Upscale only
+    }
+
     dng_data->fps_float = fps;
-    memcpy(dng_data->par, par, sizeof(int32_t) * 4);
 
     dng_data->raw_input_state = (mlv_data->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) ? COMPRESSED_RAW : UNCOMPRESSED_RAW;
     dng_data->raw_output_state = (dng_data->raw_input_state && (raw_state == 2)) ? COMPRESSED_ORIG : raw_state;
@@ -1215,8 +1265,17 @@ dngObject_t * initDngObject(mlvObject_t * mlv_data, int raw_state, double fps, i
     dng_data->image_buf  = malloc(dng_data->image_size);
     dng_data->image_buf2 = malloc(dng_data->image_size);
 
-    dng_data->image_size_unpacked = dng_get_image_size(mlv_data, IMG_SIZE_UNPACKED, 0);
+    dng_data->image_size_unpacked = dng_data->image_size;
     dng_data->image_buf_unpacked = malloc(dng_data->image_size_unpacked);
+
+    if (!dng_data->header_buf ||
+        !dng_data->image_buf ||
+        !dng_data->image_buf2 ||
+        !dng_data->image_buf_unpacked)
+    {
+        freeDngObject(dng_data);
+        return NULL;
+    }
 
     return dng_data;
 }
